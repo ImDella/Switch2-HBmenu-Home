@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: ISC
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (c) 2026 ImDella
  * Real-time Switch 2 audio mixer:
  * - Procedural tactile Switch 2 UI SFX (built-in default & fallback)
  * - Custom .zip Sound Packs (via minizip) with smart filename matching

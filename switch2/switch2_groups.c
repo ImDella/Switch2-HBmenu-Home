@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: ISC
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (c) 2026 ImDella
  * Virtual Groups (Switch 2 Groups / virtual folders) for Switch2-HBmenu-Home.
  * Stored in sdmc:/config/nx-hbmenu/switch2_groups.cfg (libconfig format).
  */

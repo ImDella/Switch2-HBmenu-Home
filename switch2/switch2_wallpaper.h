@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: ISC
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (c) 2026 ImDella
  * Switch 2 custom wallpaper loader (JPG via libturbojpeg, PNG via libpng).
  */
 #ifndef HBMENU_SWITCH2_WALLPAPER_H

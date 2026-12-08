@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: ISC
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (c) 2026 ImDella
  * Switch 2 custom wallpaper loader (JPG via libturbojpeg, PNG via libpng).
  * Automatically downscales oversized images to fit <= 1920x1080 RGBA32.
  */

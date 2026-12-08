@@ -146,4 +146,8 @@ This project is an unofficial community modification and is not affiliated with,
 
 ## License
 
-This project is licensed under the **ISC License** — see [LICENSE.md](LICENSE.md) for details.
+Copyright (c) 2026 ImDella
+
+This project (`Switch2-HBmenu-Home` and its Switch 2 HOME UI, Settings, Virtual Groups, Wallpaper, and SFX additions) is licensed under the **GNU General Public License v2.0 only (`GPL-2.0-only`)** — see [LICENSE](LICENSE) for details.
+
+Upstream `nx-hbmenu` / `ounce-hbmenu` base code remains under its original **ISC License** — see [LICENSE-nx-hbmenu.md](LICENSE-nx-hbmenu.md). Third-party libraries (`nanosvg`, `dr_mp3`, and linked portlibs) retain their respective licenses.

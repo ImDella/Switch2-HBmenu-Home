@@ -46,5 +46,6 @@ program.
 
 ## License
 
-The menu is upstream's, under its ISC license (`LICENSE.md`).
-`third_party/nanosvg` is under its zlib license.
+`Switch2-HBmenu-Home` additions (`switch2_ui`, `switch2_groups`, `switch2_sfx`, `switch2_wallpaper`) are licensed under **GPL-2.0-only** (`../LICENSE`).
+Upstream `nx-hbmenu` / `ounce-hbmenu` code remains under its original ISC license (`../LICENSE-nx-hbmenu.md`).
+`third_party/nanosvg` is under its zlib license, and `third_party/dr_mp3.h` is Public Domain / MIT-0.

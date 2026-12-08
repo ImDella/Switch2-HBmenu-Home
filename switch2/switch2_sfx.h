@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: ISC
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (c) 2026 ImDella
  * Real-time Switch 2 audio engine: procedural tactile SFX, ZIP sound packs,
  * and streaming BGM (WAV / MP3 / OGG) via audout.
  */
