@@ -2838,7 +2838,7 @@ static void drawSettingsView(void) {
         DrawText(interuiregular14, 68, 456, muted, "MP4 / MKV / MOV / WEBM");
     }
 
-    DrawText(interuiregular14, 68, 550, muted, "Switch 2 HOME UI v2.2.0");
+    DrawText(interuiregular14, 68, 550, muted, "Switch 2 HOME UI v2.2.1");
     DrawText(interuiregular14, 68, 572, muted, "by ImDella");
     DrawText(interuiregular14, 68, 594, muted, "Base: ouncebrew / switchbrew");
     DrawText(interuiregular14, 68, 616, muted, "Saved automatically to SD");

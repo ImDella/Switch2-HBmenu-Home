@@ -52,8 +52,8 @@ typedef const uint8_t **BvSwrIn;
 #define BV_NAME_MAX        128
 #define BV_PATH_MAX        (FS_MAX_PATH + 160)
 
-#define BV_VQ_CAP          96
-#define BV_AQ_CAP          192
+#define BV_VQ_CAP          128
+#define BV_AQ_CAP          384
 #define BV_APCM_CAP        16384
 #define BV_AUDIO_RATE      48000
 #define BV_AUDIO_CHANNELS  2
@@ -135,6 +135,7 @@ static double             s_vpts_base = 0.0;
 static double             s_last_vpts_sec = 0.0;
 static bool               s_has_next_vframe = false;
 static double             s_next_vpts_sec = 0.0;
+static bool               s_first_frame_pending = false;
 static bool               s_eof_recorded = false;
 static double             s_eof_elapsed = 0.0;
 
@@ -479,6 +480,7 @@ static void closeStream(void) {
     s_last_vpts_sec = 0.0;
     s_has_next_vframe = false;
     s_next_vpts_sec = 0.0;
+    s_first_frame_pending = false;
     s_eof_recorded = false;
     s_eof_elapsed = 0.0;
 }
@@ -486,7 +488,10 @@ static void closeStream(void) {
 /* --- Demux & Decode ------------------------------------------------------- */
 
 static void demuxFill(void) {
-    while (!s_demux_eof && s_vq_count < BV_VQ_CAP && s_aq_count < BV_AQ_CAP) {
+    while (!s_demux_eof &&
+           ((s_vq_count < BV_VQ_CAP && s_aq_count < BV_AQ_CAP) ||
+            s_vq_count == 0 ||
+            (s_has_audio && s_aq_count == 0))) {
         AVPacket *pkt = av_packet_alloc();
         if (!pkt)
             break;
@@ -499,13 +504,21 @@ static void demuxFill(void) {
         }
 
         if (pkt->stream_index == s_vstream) {
-            s_vq[s_vq_tail] = pkt;
-            s_vq_tail = (s_vq_tail + 1) % BV_VQ_CAP;
-            s_vq_count++;
+            if (s_vq_count < BV_VQ_CAP) {
+                s_vq[s_vq_tail] = pkt;
+                s_vq_tail = (s_vq_tail + 1) % BV_VQ_CAP;
+                s_vq_count++;
+            } else {
+                av_packet_free(&pkt);
+            }
         } else if (s_adec && s_has_audio && pkt->stream_index == s_astream) {
-            s_aq[s_aq_tail] = pkt;
-            s_aq_tail = (s_aq_tail + 1) % BV_AQ_CAP;
-            s_aq_count++;
+            if (s_aq_count < BV_AQ_CAP) {
+                s_aq[s_aq_tail] = pkt;
+                s_aq_tail = (s_aq_tail + 1) % BV_AQ_CAP;
+                s_aq_count++;
+            } else {
+                av_packet_free(&pkt);
+            }
         } else {
             av_packet_free(&pkt);
         }
@@ -717,12 +730,12 @@ static void openOptionalAudio(void) {
         goto fail;
 
 #if LIBAVUTIL_VERSION_MAJOR >= 58
-    AVChannelLayout in_layout;
+    AVChannelLayout in_layout = {0};
     if (s_adec->ch_layout.nb_channels > 0)
         av_channel_layout_copy(&in_layout, &s_adec->ch_layout);
     else
         av_channel_layout_default(&in_layout, BV_AUDIO_CHANNELS);
-    AVChannelLayout out_layout;
+    AVChannelLayout out_layout = {0};
     av_channel_layout_default(&out_layout, BV_AUDIO_CHANNELS);
 
     int rc = swr_alloc_set_opts2(&s_swr, &out_layout, AV_SAMPLE_FMT_S16, BV_AUDIO_RATE,
@@ -835,15 +848,21 @@ static bool openStream(const char *video_path) {
         goto fail;
 
     openOptionalAudio();
+    /* Keep BGM muted during silent / audio-disabled boot videos too. */
+    if (!s_has_audio)
+        switch2ClipAudioStart(0);
 
-    /* Prime frame 0 and audio ring buffer before showing the clip. */
+    /* Prime frame 0 (uploaded inside the first render frame so resetUploads()
+     * cannot discard it) and audio ring buffer before showing the clip. */
     demuxFill();
     double first_pts = 0.0;
-    if (!decodeNextVideoFrame(&first_pts) || !uploadVideoFrame(s_vframe)) {
+    if (!decodeNextVideoFrame(&first_pts)) {
         av_frame_unref(s_vframe);
         goto fail;
     }
-    av_frame_unref(s_vframe);
+    av_frame_unref(s_upload_frame);
+    av_frame_move_ref(s_upload_frame, s_vframe);
+    s_first_frame_pending = true;
     pumpAudio();
 
     s_start_tick = armGetSystemTick();
@@ -948,7 +967,8 @@ void switch2BootVideoFrame(void) {
     demuxFill();
     pumpAudio();
 
-    bool need_upload = false;
+    bool need_upload = s_first_frame_pending;
+    s_first_frame_pending = false;
     for (int step = 0; step < 8; step++) {
         if (!s_has_next_vframe && !s_video_eof) {
             double pts = 0.0;
