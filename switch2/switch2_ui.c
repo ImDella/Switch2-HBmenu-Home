@@ -642,6 +642,7 @@ void switch2UiInit(ThemePreset system_preset) {
 }
 
 void switch2UiExit(void) {
+    switch2GroupsClearCache();
     switch2WallpaperUnload();
 }
 
@@ -742,6 +743,14 @@ static int cmpVisibleAlpha(const void *a, const void *b) {
     return strcasecmp(pa->me->name, pb->me->name);
 }
 
+static int cmpVisibleFavFirst(const void *a, const void *b) {
+    const VisiblePair *pa = (const VisiblePair *)a;
+    const VisiblePair *pb = (const VisiblePair *)b;
+    if (pa->me->starred != pb->me->starred)
+        return pa->me->starred ? -1 : 1;
+    return cmpVisibleAlpha(a, b);
+}
+
 static void rebuildVisibleList(menu_s *menu) {
     s_visible_count = 0;
     if (!menu) return;
@@ -756,21 +765,34 @@ static void rebuildVisibleList(menu_s *menu) {
                          s_cfg.hide_grouped && switch2GroupsCount() > 0);
 
     VisiblePair pairs[MAX_VISIBLE_ENTRIES];
-    int idx = 0;
-    for (menuEntry_s *me = menu->firstEntry; me && s_visible_count < MAX_VISIBLE_ENTRIES; me = me->next, idx++) {
-        if (filter_group && !switch2GroupContains(s_active_group, me->path))
-            continue;
-        if (filter_fav && !me->starred)
-            continue;
-        if (hide_grouped && me->type == ENTRY_TYPE_FILE && switch2GroupsHasAppInAny(me->path))
-            continue;
-        pairs[s_visible_count].me = me;
-        pairs[s_visible_count].orig_idx = idx;
-        s_visible_count++;
-    }
+    if (filter_group) {
+        static menuEntry_s *s_grp_entries[MAX_VISIBLE_ENTRIES];
+        static int s_grp_indices[MAX_VISIBLE_ENTRIES];
+        int gn = switch2GroupCollectEntries(s_active_group, menu, s_grp_entries, s_grp_indices, MAX_VISIBLE_ENTRIES);
+        for (int i = 0; i < gn; i++) {
+            pairs[i].me = s_grp_entries[i];
+            pairs[i].orig_idx = s_grp_indices[i];
+        }
+        s_visible_count = gn;
+        if (s_visible_count > 1) {
+            qsort(pairs, (size_t)s_visible_count, sizeof(VisiblePair),
+                  (s_cfg.sort_order == 1) ? cmpVisibleAlpha : cmpVisibleFavFirst);
+        }
+    } else {
+        int idx = 0;
+        for (menuEntry_s *me = menu->firstEntry; me && s_visible_count < MAX_VISIBLE_ENTRIES; me = me->next, idx++) {
+            if (filter_fav && !me->starred)
+                continue;
+            if (hide_grouped && me->type == ENTRY_TYPE_FILE && switch2GroupsHasAppInAny(me->path))
+                continue;
+            pairs[s_visible_count].me = me;
+            pairs[s_visible_count].orig_idx = idx;
+            s_visible_count++;
+        }
 
-    if (s_cfg.sort_order == 1 && !menuIsThemeMenuActive() && s_visible_count > 1) {
-        qsort(pairs, (size_t)s_visible_count, sizeof(VisiblePair), cmpVisibleAlpha);
+        if (s_cfg.sort_order == 1 && !theme_active && s_visible_count > 1) {
+            qsort(pairs, (size_t)s_visible_count, sizeof(VisiblePair), cmpVisibleAlpha);
+        }
     }
 
     for (int i = 0; i < s_visible_count; i++) {
@@ -784,7 +806,7 @@ static void rebuildVisibleList(menu_s *menu) {
     if (s_sel > max_sel) s_sel = max_sel;
     if (s_sel < 0) s_sel = 0;
 
-    if (s_visible_count > 0 && s_sel >= gc && s_sel < content_slots) {
+    if (s_visible_count > 0 && s_sel >= gc && s_sel < content_slots && s_visible_indices[s_sel - gc] >= 0) {
         menu->curEntry = s_visible_indices[s_sel - gc];
     }
 }
@@ -797,14 +819,14 @@ static void syncSelectionFromMenu(menu_s *menu) {
         return;
     }
     for (int i = 0; i < s_visible_count; i++) {
-        if (s_visible_indices[i] == menu->curEntry) {
+        if (s_visible_indices[i] >= 0 && s_visible_indices[i] == menu->curEntry) {
             s_sel = gc + i;
             return;
         }
     }
     if (s_sel >= gc + s_visible_count)
         s_sel = gc + s_visible_count - 1;
-    if (s_sel >= gc)
+    if (s_sel >= gc && s_visible_indices[s_sel - gc] >= 0)
         menu->curEntry = s_visible_indices[s_sel - gc];
 }
 
@@ -813,7 +835,8 @@ static void activateEntry(menu_s *menu, int vis_idx) {
     if (!menu || vis_idx < 0 || vis_idx >= s_visible_count)
         return;
     menuEntry_s *me = s_visible[vis_idx];
-    menu->curEntry = s_visible_indices[vis_idx];
+    if (s_visible_indices[vis_idx] >= 0)
+        menu->curEntry = s_visible_indices[vis_idx];
 
     if (me->type == ENTRY_TYPE_FOLDER) {
         /* Audit Fix #1: reset Favorites/Group filter & scroll when entering a subfolder */
@@ -2338,7 +2361,7 @@ static void drawSettingsView(void) {
         DrawText(interuiregular14, 68, 462, muted, "config/nx-hbmenu/bgm/");
     }
 
-    DrawText(interuiregular14, 68, 550, muted, "Switch 2 HOME UI v2.1");
+    DrawText(interuiregular14, 68, 550, muted, "Switch 2 HOME UI v2.1.1");
     DrawText(interuiregular14, 68, 572, muted, "by ImDella");
     DrawText(interuiregular14, 68, 594, muted, "Base: ouncebrew / switchbrew");
     DrawText(interuiregular14, 68, 616, muted, "Saved automatically to SD");
@@ -2913,8 +2936,33 @@ bool switch2MenuUpdate(u64 down) {
             } else if (s_sel < content_slots) {
                 switch2SfxPlay(S2Sfx_Star);
                 menuEntry_s *target = s_visible[s_sel - gc];
-                toggleStarState(target);
-                syncSelectionFromMenu(menuGetCurrent());
+                if (s_visible_indices[s_sel - gc] >= 0) {
+                    toggleStarState(target);
+                    switch2GroupsSyncStarred(target->path, target->starred);
+                    syncSelectionFromMenu(menuGetCurrent());
+                } else {
+                    if (target->starpath[0]) {
+                        if (target->starred) {
+                            if (fileExists(target->starpath))
+                                remove(target->starpath);
+                        } else {
+                            if (!fileExists(target->starpath)) {
+                                FILE *f = fopen(target->starpath, "w");
+                                if (f) fclose(f);
+                            }
+                        }
+                        target->starred = fileExists(target->starpath);
+                        switch2GroupsSyncStarred(target->path, target->starred);
+                    }
+                    rebuildVisibleList(menuGetCurrent());
+                    int gc_now = inlineGroupsCount();
+                    for (int vi = 0; vi < s_visible_count; vi++) {
+                        if (s_visible[vi] == target) {
+                            s_sel = gc_now + vi;
+                            break;
+                        }
+                    }
+                }
             }
         }
         return false;
@@ -2964,7 +3012,7 @@ bool switch2MenuUpdate(u64 down) {
     else if (s_sel != prev_sel)
         switch2SfxPlay(S2Sfx_Move);
 
-    if (s_visible_count > 0 && s_sel >= gc && s_sel < content_slots)
+    if (s_visible_count > 0 && s_sel >= gc && s_sel < content_slots && s_visible_indices[s_sel - gc] >= 0)
         menu->curEntry = s_visible_indices[s_sel - gc];
 
     return false;
@@ -3168,6 +3216,7 @@ void switch2HandleTouch(menu_s *menu) {
                         if (s_focus == S2Focus_Apps && s_group_sel == i) {
                             if (i < gcount) {
                                 s_active_group = i;
+                                s_group_opened_from_home = false;
                                 s_favorites_only = false;
                                 s_view = S2View_Grid;
                                 s_sel = 0;
@@ -3224,7 +3273,7 @@ void switch2HandleTouch(menu_s *menu) {
                             switch2SfxPlay(S2Sfx_Move);
                             s_focus = S2Focus_Apps;
                             s_sel = i;
-                            if (i >= gc && i < content_slots)
+                            if (i >= gc && i < content_slots && s_visible_indices[i - gc] >= 0)
                                 menu->curEntry = s_visible_indices[i - gc];
                         }
                         return;
@@ -3260,7 +3309,7 @@ void switch2HandleTouch(menu_s *menu) {
                             switch2SfxPlay(S2Sfx_Move);
                             s_focus = S2Focus_Apps;
                             s_sel = i;
-                            if (i >= gc && i < content_slots)
+                            if (i >= gc && i < content_slots && s_visible_indices[i - gc] >= 0)
                                 menu->curEntry = s_visible_indices[i - gc];
                         }
                         return;

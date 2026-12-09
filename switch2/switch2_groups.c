@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <libconfig.h>
 
 #include "switch2_groups.h"
@@ -16,14 +17,71 @@ typedef struct {
     int app_count;
 } S2Group;
 
+typedef struct {
+    char path[PATH_MAX + 8];
+    menuEntry_s *entry; /* NULL when missing or invalid on SD */
+    bool tried;
+} S2ExtCacheSlot;
+
 static S2Group s_groups[S2_MAX_GROUPS];
 static int s_group_count = 0;
+
+static S2ExtCacheSlot *s_ext_cache = NULL;
+static int s_ext_count = 0;
+static int s_ext_cap = 0;
 
 static void getGroupsPath(char *out, size_t out_size) {
     snprintf(out, out_size, "%s/config/nx-hbmenu/switch2_groups.cfg", menuGetRootBasePath());
 }
 
+static bool hasNroExtension(const char *path) {
+    if (!path || !path[0])
+        return false;
+    const char *slash = strrchr(path, '/');
+    const char *dot = strrchr(path, '.');
+    if (!dot || (slash && dot < slash))
+        return false;
+    return strcasecmp(dot, ".nro") == 0;
+}
+
+static void resetNegativeCacheForPath(const char *path) {
+    if (!path || !path[0])
+        return;
+    for (int i = 0; i < s_ext_count; i++) {
+        if (strcmp(s_ext_cache[i].path, path) == 0 && s_ext_cache[i].entry == NULL) {
+            s_ext_cache[i].tried = false;
+            return;
+        }
+    }
+}
+
+void switch2GroupsClearCache(void) {
+    for (int i = 0; i < s_ext_count; i++) {
+        if (s_ext_cache[i].entry) {
+            menuDeleteEntry(s_ext_cache[i].entry, 0);
+            s_ext_cache[i].entry = NULL;
+        }
+    }
+    free(s_ext_cache);
+    s_ext_cache = NULL;
+    s_ext_count = 0;
+    s_ext_cap = 0;
+}
+
+void switch2GroupsSyncStarred(const char *path, bool starred) {
+    if (!path || !path[0])
+        return;
+    for (int i = 0; i < s_ext_count; i++) {
+        if (strcmp(s_ext_cache[i].path, path) == 0) {
+            if (s_ext_cache[i].entry)
+                s_ext_cache[i].entry->starred = starred;
+            return;
+        }
+    }
+}
+
 void switch2GroupsLoad(void) {
+    switch2GroupsClearCache();
     s_group_count = 0;
     config_t cfg;
     config_init(&cfg);
@@ -53,10 +111,18 @@ void switch2GroupsLoad(void) {
             config_setting_t *apps = config_setting_lookup(grp, "apps");
             if (apps && (config_setting_is_array(apps) || config_setting_is_list(apps))) {
                 int m = config_setting_length(apps);
-                if (m > S2_MAX_APPS_PER_GROUP) m = S2_MAX_APPS_PER_GROUP;
-                for (int j = 0; j < m; j++) {
+                for (int j = 0; j < m && dst->app_count < S2_MAX_APPS_PER_GROUP; j++) {
                     const char *app_path = config_setting_get_string_elem(apps, j);
-                    if (app_path && app_path[0]) {
+                    if (!app_path || !app_path[0])
+                        continue;
+                    bool dup = false;
+                    for (int k = 0; k < dst->app_count; k++) {
+                        if (strcmp(dst->apps[k], app_path) == 0) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
                         snprintf(dst->apps[dst->app_count], PATH_MAX, "%s", app_path);
                         dst->app_count++;
                     }
@@ -160,6 +226,7 @@ bool switch2GroupToggleApp(int group_idx, const char *path) {
         }
     }
     if (g->app_count < S2_MAX_APPS_PER_GROUP) {
+        resetNegativeCacheForPath(path);
         snprintf(g->apps[g->app_count], PATH_MAX, "%s", path);
         g->app_count++;
         switch2GroupsSave();
@@ -178,24 +245,119 @@ bool switch2GroupsHasAppInAny(const char *path) {
     return false;
 }
 
-int switch2GroupCountPresent(int group_idx, menu_s *menu) {
-    if (group_idx < 0 || group_idx >= s_group_count || !menu)
+static menuEntry_s *findEntryInMenu(menu_s *menu, const char *path, int *out_idx) {
+    if (out_idx)
+        *out_idx = -1;
+    if (!menu || !path || !path[0])
+        return NULL;
+    int idx = 0;
+    for (menuEntry_s *me = menu->firstEntry; me; me = me->next, idx++) {
+        if (me->type == ENTRY_TYPE_FILE && strcmp(me->path, path) == 0) {
+            if (out_idx)
+                *out_idx = idx;
+            return me;
+        }
+    }
+    return NULL;
+}
+
+static menuEntry_s *resolveExternalEntry(const char *path) {
+    if (!path || !path[0])
+        return NULL;
+
+    S2ExtCacheSlot *slot = NULL;
+    for (int i = 0; i < s_ext_count; i++) {
+        if (strcmp(s_ext_cache[i].path, path) == 0) {
+            if (s_ext_cache[i].tried)
+                return s_ext_cache[i].entry;
+            slot = &s_ext_cache[i];
+            break;
+        }
+    }
+
+    if (!slot) {
+        if (s_ext_count >= s_ext_cap) {
+            int new_cap = (s_ext_cap > 0) ? (s_ext_cap * 2) : 16;
+            S2ExtCacheSlot *grown = (S2ExtCacheSlot *)realloc(s_ext_cache, (size_t)new_cap * sizeof(S2ExtCacheSlot));
+            if (!grown)
+                return NULL;
+            s_ext_cache = grown;
+            s_ext_cap = new_cap;
+        }
+        slot = &s_ext_cache[s_ext_count++];
+        memset(slot, 0, sizeof(*slot));
+        size_t plen = strlen(path);
+        if (plen >= sizeof(slot->path))
+            plen = sizeof(slot->path) - 1;
+        memcpy(slot->path, path, plen);
+        slot->path[plen] = '\0';
+    }
+
+    slot->tried = true;
+    slot->entry = NULL;
+
+    if (!hasNroExtension(path) || !fileExists(path))
+        return NULL;
+
+    menuEntry_s *me = menuCreateEntry(ENTRY_TYPE_FILE);
+    if (!me)
+        return NULL;
+
+    size_t plen = strlen(path);
+    if (plen >= sizeof(me->path))
+        plen = sizeof(me->path) - 1;
+    memcpy(me->path, path, plen);
+    me->path[plen] = '\0';
+
+    const char *slash = strrchr(me->path, '/');
+    const char *fname = (slash && slash[1]) ? (slash + 1) : me->path;
+
+    if (!menuEntryLoad(me, fname, false, true)) {
+        menuDeleteEntry(me, 0);
+        return NULL;
+    }
+
+    slot->entry = me;
+    return me;
+}
+
+int switch2GroupCollectEntries(int group_idx, menu_s *menu, menuEntry_s **out_entries, int *out_menu_indices, int max_out) {
+    if (group_idx < 0 || group_idx >= s_group_count || !out_entries || max_out <= 0)
         return 0;
+    const S2Group *g = &s_groups[group_idx];
     int count = 0;
-    for (menuEntry_s *me = menu->firstEntry; me; me = me->next) {
-        if (switch2GroupContains(group_idx, me->path))
-            count++;
+
+    for (int i = 0; i < g->app_count && count < max_out; i++) {
+        int midx = -1;
+        menuEntry_s *me = findEntryInMenu(menu, g->apps[i], &midx);
+        if (!me)
+            me = resolveExternalEntry(g->apps[i]);
+        if (!me)
+            continue;
+
+        bool dup = false;
+        for (int k = 0; k < count; k++) {
+            if (out_entries[k] == me) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+
+        out_entries[count] = me;
+        if (out_menu_indices)
+            out_menu_indices[count] = midx;
+        count++;
     }
     return count;
 }
 
+int switch2GroupCountPresent(int group_idx, menu_s *menu) {
+    menuEntry_s *entries[S2_MAX_APPS_PER_GROUP];
+    return switch2GroupCollectEntries(group_idx, menu, entries, NULL, S2_MAX_APPS_PER_GROUP);
+}
+
 int switch2GroupCollectIcons(int group_idx, menu_s *menu, menuEntry_s **out_entries, int max_out) {
-    if (group_idx < 0 || group_idx >= s_group_count || !menu || !out_entries || max_out <= 0)
-        return 0;
-    int count = 0;
-    for (menuEntry_s *me = menu->firstEntry; me && count < max_out; me = me->next) {
-        if (switch2GroupContains(group_idx, me->path))
-            out_entries[count++] = me;
-    }
-    return count;
+    return switch2GroupCollectEntries(group_idx, menu, out_entries, NULL, max_out);
 }

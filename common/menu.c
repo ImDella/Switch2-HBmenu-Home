@@ -3,6 +3,7 @@
 #include "netloader.h"
 #ifdef __SWITCH2__
 #include "../switch2/switch2_ui.h"
+#include "../switch2/switch2_groups.h"
 #endif
 
 #ifndef __SWITCH__
@@ -66,7 +67,7 @@ void toggleStarState(menuEntry_s* arg) {
     menuEntry_s* meSearch = menu->firstEntry;
     menu->curEntry = -1;
     int i = 0;
-    while (menu->curEntry < 0) {
+    while (meSearch != NULL && menu->curEntry < 0) {
         if (me == meSearch)
             menu->curEntry = i;
         else {
@@ -74,6 +75,8 @@ void toggleStarState(menuEntry_s* arg) {
             i++;
         }
     }
+    if (menu->curEntry < 0)
+        menu->curEntry = 0;
 }
 
 static enum
@@ -175,6 +178,7 @@ void menuStartupCommon(void) {
     #ifdef __SWITCH2__
     renderAliasImageVector(theme_icon_large, data->buffer);
     renderAliasImageVector(theme_icon_small, data->buffer);
+    switch2GroupsClearCache();
     #endif
 
     layoutobj = &themeCurrent.layoutObjects[ThemeLayoutId_FrontWave];

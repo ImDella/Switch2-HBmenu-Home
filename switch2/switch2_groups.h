@@ -15,6 +15,8 @@
 
 void switch2GroupsLoad(void);
 void switch2GroupsSave(void);
+void switch2GroupsClearCache(void);
+void switch2GroupsSyncStarred(const char *path, bool starred);
 
 int switch2GroupsCount(void);
 const char *switch2GroupName(int group_idx);
@@ -29,5 +31,6 @@ bool switch2GroupsHasAppInAny(const char *path);
 
 int switch2GroupCountPresent(int group_idx, menu_s *menu);
 int switch2GroupCollectIcons(int group_idx, menu_s *menu, menuEntry_s **out_entries, int max_out);
+int switch2GroupCollectEntries(int group_idx, menu_s *menu, menuEntry_s **out_entries, int *out_menu_indices, int max_out);
 
 #endif
