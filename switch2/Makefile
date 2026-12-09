@@ -24,7 +24,7 @@ endif
 TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/libounce/switch2_rules
 
-APP_VERSION	:=	2.1.1
+APP_VERSION	:=	2.2.0
 APP_TITLE	:=	Homebrew Menu
 APP_AUTHOR	:=	ImDella, ouncebrew, switchbrew
 
@@ -43,14 +43,17 @@ ICON		?=	switch2/icon.jpg
 #---------------------------------------------------------------------------------
 ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
 
-# libavformat/libavcodec/libswscale turn a dropped-in video file into the
-# boot clip's frame sequence on the console, so a boot video needs no PC-side
-# conversion. The other libav* entries are their dependencies.
+# libavformat/libavcodec/libswscale/libswresample stream boot videos directly
+# on the console in real time without pre-extracting frames on PC or SD.
 PKGS	:=	libconfig libturbojpeg libpng freetype2 physfs vorbisfile vorbis ogg minizip zlib \
 		libavformat libavcodec libswscale libswresample libavutil
 
+PKG_CONFIG	:=	PKG_CONFIG_DIR= PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= \
+			PKG_CONFIG_LIBDIR="$(PORTLIBS_SWITCH2)/lib/pkgconfig:$(PORTLIBS)/lib/pkgconfig" \
+			pkg-config --static
+
 CFLAGS	:=	-g -Wall -O2 -ffunction-sections -fdata-sections \
-			$(ARCH) $(DEFINES) `$(PREFIX)pkg-config --cflags $(PKGS)`
+			$(ARCH) $(DEFINES) `$(PKG_CONFIG) --cflags $(PKGS)`
 
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -DVERSION=\"v$(APP_VERSION)\"
 
@@ -59,7 +62,7 @@ CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:= -lvulkan `$(PREFIX)pkg-config --libs $(PKGS)` -lnx
+LIBS	:= -lvulkan `$(PKG_CONFIG) --libs $(PKGS)` -lnx
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing

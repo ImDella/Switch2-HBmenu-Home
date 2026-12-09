@@ -14,23 +14,15 @@ Programs not built with the Switch 2 devkit show a warning before they start.
   console's output resolution and refresh rate: 1080p handheld, and the TV's
   resolution docked, up to **3840 × 2160 at 60 fps**.
 - **Boot videos from any video file.** Drop a video (`.mp4`, `.mov`, `.mkv`,
-  `.webm`, ...) in `config/nx-hbmenu/bootvideo/` and the menu builds the frames
-  itself on the console with FFmpeg: no conversion step on a PC. Each video
-  becomes a clip in a folder of its own under there, named after the file, and
-  Settings → General → *Boot Video Clip* chooses between them, with a Random
-  option that picks one for each launch. *Boot Video* picks when it plays
-  (Always / First Opening / Never) and *Rebuild Boot Frames* converts again on
-  demand. Frames are capped at 1080p and 30 fps and letterboxed to 16:9, and a
-  clip is rebuilt when its video is replaced. Loose frames sitting directly in
-  the folder are offered as "Default". The video's audio track is decoded
-  alongside the frames into `audio.wav` and plays with the clip, taking over
-  the music channel for its length; *Boot Video Audio* turns it off and
-  *Boot Video Volume*, under Audio, sets how loud it is. What happened is
-  written to `config/nx-hbmenu/bootvideo/extract.log`.
+  `.webm`, ...) in `config/nx-hbmenu/bootvideo/` and the menu streams it
+  directly on the console in real time with FFmpeg — no PC conversion step and
+  no extracted frame files on SD. Settings → **Boot Video** picks when it plays
+  (`First Opening` / `Always` / `Never`), selects a clip or `Random`, controls
+  dedicated clip audio/volume, and provides an on-demand Preview Clip button.
 - **Opening transitions.** Settings → Appearance → *Opening Transition* picks
-  how the home screen assembles itself on launch: the Switch 2 cascade, a plain
-  fade, a staggered slide up, a staggered zoom, or no animation at all. Leaving
-  Settings replays the opening, so a change can be seen without relaunching.
+  how the home screen assembles itself on launch (`Instant` default, `Staged`
+  cascade, `Fade`, `Slide Up`, or `Zoom`). Leaving Settings replays the opening
+  whenever that option is changed.
 
 ## Build
 
@@ -64,6 +56,6 @@ program.
 
 ## License
 
-`Switch2-HBmenu-Home` additions (`switch2_ui`, `switch2_groups`, `switch2_sfx`, `switch2_wallpaper`) are licensed under **GPL-2.0-only** (`../LICENSE`).
+`Switch2-HBmenu-Home` additions (`switch2_ui`, `switch2_groups`, `switch2_sfx`, `switch2_wallpaper`, `switch2_bootvideo`) are licensed under **GPL-2.0-only** (`../LICENSE`).
 Upstream `nx-hbmenu` / `ounce-hbmenu` code remains under its original ISC license (`../LICENSE-nx-hbmenu.md`).
 `third_party/nanosvg` is under its zlib license, and `third_party/dr_mp3.h` is Public Domain / MIT-0.

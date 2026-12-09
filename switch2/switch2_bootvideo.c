@@ -1,154 +1,152 @@
 /* SPDX-License-Identifier: GPL-2.0-only
- * Copyright (c) 2026 ImDella
- * Switch 2 boot video.
+ * Copyright (c) 2026 ImDella, Bryce4643
  *
- * A clip is a JPEG frame sequence (frame_0000.jpg, frame_0001.jpg, ...) in a
- * folder under sdmc:/config/nx-hbmenu/bootvideo, so playback needs no video
- * codec: each frame is decoded with libjpeg-turbo straight into one reusable
- * GPU surface, just in time, which keeps the memory cost to a single RGBA
- * buffer.
- *
- *     bootvideo/
- *       Zelda/            one clip, chosen by folder name
- *         frame_0000.jpg ...
- *         manifest.txt
- *       Skyward/
- *         ...
- *       frame_0000.jpg    loose frames, offered as "Default"
- *       ...
- *
- * A video file dropped in the bootvideo folder is turned into a clip of its
- * own, named after the file; one dropped inside a clip folder is turned into
- * that clip. Either way it happens on the console (switch2_bootvideo_extract.c),
- * once, so a boot video is just a file to copy across: no ffmpeg on a PC. A
- * manifest records which file the frames came from, so replacing the video
- * rebuilds them and a missing manifest rebuilds them too.
- *
- * The system tick counts from boot, so it is smaller right after a restart
- * than it was during the previous session. Storing the tick at which the clip
- * last played therefore tells a fresh console session from a later hbmenu
- * launch: that is the FirstOpening mode. Always ignores the record and Never
- * does not play at all.
+ * Switch 2 real-time boot video player using FFmpeg (direct file streaming).
+ * Reads directly from sdmc:/config/nx-hbmenu/bootvideo/<clip> through a
+ * stdio-backed AVIOContext (preventing FFmpeg from treating "sdmc:" as a URL
+ * scheme), decodes video on up to 4 threads into one reusable RGBA Vulkan
+ * surface, and pushes 48 kHz stereo PCM audio into switch2_sfx's ring buffer.
  */
 #include <ctype.h>
 #include <dirent.h>
 #include <limits.h>
-#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
 #include <switch.h>
-#include <turbojpeg.h>
+
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/error.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/log.h>
+#include <libavutil/mem.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+
+#if LIBAVFORMAT_VERSION_MAJOR >= 59
+typedef const AVCodec BvCodec;
+typedef const uint8_t * const *BvSwrIn;
+#else
+typedef AVCodec BvCodec;
+typedef const uint8_t **BvSwrIn;
+#endif
 
 #include "render.h"
 #include "switch2_bootvideo.h"
-#include "switch2_bootvideo_extract.h"
+#include "switch2_sfx.h"
 #include "../common/menu.h"
 
-#define BV_DIR         "config/nx-hbmenu/bootvideo"
-#define BV_STATE       "config/nx-hbmenu/bootvideo.state"
-#define BV_LOG_NAME    "extract.log"
-/* Written next to the frames by the extractor, when the video had a track. */
-#define BV_AUDIO_NAME  "audio.wav"
+#define BV_DIR             "config/nx-hbmenu/bootvideo"
+#define BV_STATE           "config/nx-hbmenu/bootvideo.state"
+#define BV_SCREEN_W        1280.0f
+#define BV_SCREEN_H        720.0f
+#define BV_MAX_H           1080
+#define BV_MAX_DURATION_S  30.0
+#define BV_IO_BUF          (64 * 1024)
+#define BV_MAX_CLIPS       64
+#define BV_NAME_MAX        128
+#define BV_PATH_MAX        (FS_MAX_PATH + 160)
 
-/* Screen the clip is drawn over: the UI's logical size. */
-#define BV_SCREEN_W    1280.0f
-#define BV_SCREEN_H    720.0f
+#define BV_VQ_CAP          96
+#define BV_AQ_CAP          192
+#define BV_APCM_CAP        16384
+#define BV_AUDIO_RATE      48000
+#define BV_AUDIO_CHANNELS  2
 
-#define BV_FPS_DEFAULT 30.0
-#define BV_FPS_MAX     30.0
-#define BV_MAX_FRAMES  600
-/* Frames of the last picture to hold after the sequence has run out. */
-#define BV_TAIL_FRAMES 6
-#define BV_MAX_FILE    (8 * 1024 * 1024)
-/* How long one extraction slice may run for, so the progress bar keeps moving
- * and the applet keeps answering the home button. */
-#define BV_SLICE_MS    30.0
-
-#define BV_MAX_CLIPS   32
-#define BV_NAME_MAX    64
-#define BV_LABEL_MAX   80
-
-#define BV_COUNTOF(a)  (sizeof(a) / sizeof((a)[0]))
-
-typedef enum {
-    BvPhase_Idle = 0,
-    BvPhase_Extracting,
-    BvPhase_Playing,
-} BvPhase;
+#define BV_COUNTOF(a)      (sizeof(a) / sizeof((a)[0]))
 
 typedef struct {
-    char name[BV_NAME_MAX];    /* what the setting stores */
-    char label[BV_LABEL_MAX];  /* what the settings screen shows */
-} BvClip;
+    FILE   *fp;
+    int64_t size;
+} BvIo;
 
-typedef struct {
-    char source[128];
-    long long size;
-    int frames;
-    double fps;
-    int width, height;
-} BvManifest;
+/* --- Clip Discovery & Selection State ------------------------------------- */
 
-typedef struct {
-    char video_name[128];
-    char video_path[FS_MAX_PATH];
-    char out_dir[FS_MAX_PATH];
-    char clip_name[BV_NAME_MAX];
-    long long size;
-} BvSource;
+static char s_clips[BV_MAX_CLIPS][BV_NAME_MAX];
+static int  s_clip_count = 0;
+static char s_clip_setting[BV_NAME_MAX] = "";
+static char s_active_clip[BV_NAME_MAX] = "";
 
-static BvPhase s_phase = BvPhase_Idle;
+static int  s_mode = Switch2BootVideo_FirstOpening;
+static bool s_audio_enabled = true;
+static int  s_audio_vol = 80;
 
-static RenderTexture s_tex = RenderTexture_None;
-static uint8_t *s_rgba = NULL;
-static tjhandle s_tj = NULL;
-static int s_frames = -1;   /* -1 = not counted yet */
-static int s_w = 0, s_h = 0;
-static double s_fps = BV_FPS_DEFAULT;
-static int s_cur = -1;
-static u64 s_start = 0;
+/* --- Active Stream State -------------------------------------------------- */
 
-static int s_mode = Switch2BootVideo_FirstOpening;
-static bool s_rebuild_pending = false;
+static bool               s_playing = false;
+static u64                s_start_tick = 0;
 
-static BvClip s_clips[BV_MAX_CLIPS];
-static int s_clip_count = 0;
-static char s_clip_setting[BV_NAME_MAX];
-static char s_clip_dir[FS_MAX_PATH];
-static bool s_clip_dir_set = false;
-static char s_clip_label[BV_LABEL_MAX];
-static char s_audio_path[FS_MAX_PATH];
+static RenderTexture      s_tex = RenderTexture_None;
+static uint8_t           *s_rgba = NULL;
+static int                s_w = 0;
+static int                s_h = 0;
+static int                s_fit_w = 0;
+static int                s_fit_h = 0;
+static int                s_fit_x = 0;
+static int                s_fit_y = 0;
 
-static BvExtractor *s_ex = NULL;
-static char s_src_name[128];
-static long long s_src_size = 0;
-static char s_ex_dir[FS_MAX_PATH];
-static float s_progress = 0.0f;
-static int s_progress_done = 0, s_progress_total = 0;
+static BvIo              *s_io = NULL;
+static AVIOContext       *s_avio = NULL;
+static AVFormatContext   *s_fmt = NULL;
+static AVCodecContext    *s_vdec = NULL;
+static AVCodecContext    *s_adec = NULL;
+static struct SwsContext *s_sws = NULL;
+static int                s_sws_w = 0;
+static int                s_sws_h = 0;
+static int                s_sws_fmt = -1;
+static struct SwrContext *s_swr = NULL;
 
-/* --- Paths ---------------------------------------------------------------- */
+static int                s_vstream = -1;
+static int                s_astream = -1;
+static AVFrame           *s_vframe = NULL;
+static AVFrame           *s_upload_frame = NULL;
+static AVFrame           *s_aframe = NULL;
+static int16_t           *s_apcm = NULL;
+static uint32_t           s_apcm_off = 0;
+static uint32_t           s_apcm_len = 0;
 
-static void rootPath(char *out, size_t sz) {
-    snprintf(out, sz, "%s/%s", menuGetRootBasePath(), BV_DIR);
-}
+static AVPacket          *s_vq[BV_VQ_CAP];
+static int                s_vq_head = 0;
+static int                s_vq_tail = 0;
+static int                s_vq_count = 0;
 
-static void logPath(char *out, size_t sz) {
-    snprintf(out, sz, "%s/%s/%s", menuGetRootBasePath(), BV_DIR, BV_LOG_NAME);
-}
+static AVPacket          *s_aq[BV_AQ_CAP];
+static int                s_aq_head = 0;
+static int                s_aq_tail = 0;
+static int                s_aq_count = 0;
 
-static void statePath(char *out, size_t sz) {
-    snprintf(out, sz, "%s/%s", menuGetRootBasePath(), BV_STATE);
-}
+static bool               s_demux_eof = false;
+static bool               s_v_flushed = false;
+static bool               s_a_flushed = false;
+static bool               s_video_eof = false;
+static bool               s_audio_eof = false;
+static bool               s_has_audio = false;
 
-/* A dirent name can be longer than the caller's buffers, and a clip folder
- * makes the paths long enough that snprintf cannot prove it fits, so the
- * copies are bounded by hand. */
-static void copyName(char *dst, size_t sz, const char *src) {
-    if (sz == 0)
+static double             s_fps = 30.0;
+static double             s_vtb = 1.0 / 30.0;
+static int64_t            s_vframe_idx = 0;
+static bool               s_vpts_base_set = false;
+static double             s_vpts_base = 0.0;
+static double             s_last_vpts_sec = 0.0;
+static bool               s_has_next_vframe = false;
+static double             s_next_vpts_sec = 0.0;
+static bool               s_eof_recorded = false;
+static double             s_eof_elapsed = 0.0;
+
+/* --- Path & Clip List Helpers --------------------------------------------- */
+
+static void copyStr(char *dst, size_t sz, const char *src) {
+    if (!dst || sz == 0)
         return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
     size_t n = strlen(src);
     if (n > sz - 1)
         n = sz - 1;
@@ -156,306 +154,28 @@ static void copyName(char *dst, size_t sz, const char *src) {
     dst[n] = '\0';
 }
 
-static void joinPath(const char *dir, const char *entry, char *out, size_t sz) {
-    copyName(out, sz, dir);
+static void joinPath(const char *dir, const char *leaf, char *out, size_t sz) {
+    copyStr(out, sz, dir);
     size_t used = strlen(out);
-    if (used + 1 < sz) {
+    if (used > 0 && out[used - 1] != '/' && used + 1 < sz)
         out[used++] = '/';
-        copyName(out + used, sz - used, entry);
-    }
+    if (used < sz)
+        copyStr(out + used, sz - used, leaf);
 }
 
-/* The folder a clip's frames live in. The root clip is the bootvideo folder
- * itself, which is where the loose frames sit. */
-static void clipDirOf(const char *name, char *out, size_t sz) {
-    if (!name || !name[0] || !strcmp(name, SWITCH2_BOOTVIDEO_ROOT))
-        snprintf(out, sz, "%s/%s", menuGetRootBasePath(), BV_DIR);
-    else
-        snprintf(out, sz, "%s/%s/%s", menuGetRootBasePath(), BV_DIR, name);
+static void rootPath(char *out, size_t sz) {
+    joinPath(menuGetRootBasePath(), BV_DIR, out, sz);
 }
 
-/* The folder the selected clip lives in. Defaults to the loose frames, which
- * is all there is until a clip is resolved. */
-static const char *clipDir(void) {
-    if (!s_clip_dir_set) {
-        clipDirOf(SWITCH2_BOOTVIDEO_ROOT, s_clip_dir, sizeof(s_clip_dir));
-        s_clip_dir_set = true;
-    }
-    return s_clip_dir;
+static void statePath(char *out, size_t sz) {
+    joinPath(menuGetRootBasePath(), BV_STATE, out, sz);
 }
 
-static void framePathIn(const char *dir, int index, char *out, size_t sz) {
-    char leaf[24];
-    snprintf(leaf, sizeof(leaf), "frame_%04d.jpg", index);
-    joinPath(dir, leaf, out, sz);
-}
-
-static void framePath(int index, char *out, size_t sz) {
-    framePathIn(clipDir(), index, out, sz);
-}
-
-static void manifestPathIn(const char *dir, char *out, size_t sz) {
-    joinPath(dir, "manifest.txt", out, sz);
-}
-
-static long long fileSize(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return -1;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return -1;
-    }
-    long sz = ftell(f);
-    fclose(f);
-    return sz < 0 ? -1 : (long long)sz;
-}
-
-/* --- Logging -------------------------------------------------------------- */
-
-static void writeLog(const char *fmt, ...) {
-    char path[FS_MAX_PATH];
-    logPath(path, sizeof(path));
-    FILE *f = fopen(path, "ab");
-    if (!f)
-        return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    va_end(ap);
-    fputc('\n', f);
-    fclose(f);
-}
-
-/* --- Frame sequence ------------------------------------------------------- */
-
-/* The frames are contiguous from zero, so the first miss is the end. */
-static int countFramesIn(const char *dir) {
-    int n = 0;
-    while (n < BV_MAX_FRAMES) {
-        char path[FS_MAX_PATH];
-        framePathIn(dir, n, path, sizeof(path));
-        FILE *f = fopen(path, "rb");
-        if (!f)
-            break;
-        fclose(f);
-        n++;
-    }
-    return n;
-}
-
-static int countFrames(void) {
-    if (s_frames < 0)
-        s_frames = countFramesIn(clipDir());
-    return s_frames;
-}
-
-/* True when the console has restarted since the clip last played. */
-static bool shouldPlay(void) {
-    char path[FS_MAX_PATH];
-    statePath(path, sizeof(path));
-    FILE *f = fopen(path, "rb");
-    const u64 now = armGetSystemTick();
-    if (!f)
-        return true;
-    unsigned long long stored = 0;
-    if (fscanf(f, "%llu", &stored) != 1)
-        stored = 0;
-    fclose(f);
-    return now < (u64)stored;
-}
-
-static void markPlayed(void) {
-    char path[FS_MAX_PATH];
-    statePath(path, sizeof(path));
-    FILE *f = fopen(path, "wb");
-    if (!f)
-        return;
-    fprintf(f, "%llu\n", (unsigned long long)armGetSystemTick());
-    fclose(f);
-}
-
-/* --- Clip list ------------------------------------------------------------ */
-
-static bool isDirectory(const char *path) {
-    DIR *d = opendir(path);
-    if (!d)
-        return false;
-    closedir(d);
-    return true;
-}
-
-static bool hasFirstFrame(const char *dir) {
-    char path[FS_MAX_PATH];
-    framePathIn(dir, 0, path, sizeof(path));
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return false;
-    fclose(f);
-    return true;
-}
-
-static int cmpClip(const void *a, const void *b) {
-    const BvClip *ca = (const BvClip *)a;
-    const BvClip *cb = (const BvClip *)b;
-    return strcasecmp(ca->label, cb->label);
-}
-
-/* Every folder under the bootvideo folder that holds frames is a clip. The
- * loose frames in the bootvideo folder itself come last, as "Default", so an
- * unset choice lands on a clip that was made on purpose. */
-static void buildClipList(void) {
-    s_clip_count = 0;
-
-    char root[FS_MAX_PATH];
+static void clipFilePath(const char *name, char *out, size_t sz) {
+    char root[BV_PATH_MAX];
     rootPath(root, sizeof(root));
-
-    DIR *d = opendir(root);
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            if (s_clip_count >= BV_MAX_CLIPS - 1)
-                break;
-            if (ent->d_name[0] == '.')
-                continue;
-            if (strlen(ent->d_name) >= BV_NAME_MAX)
-                continue;
-            char sub[FS_MAX_PATH];
-            joinPath(root, ent->d_name, sub, sizeof(sub));
-            if (!isDirectory(sub) || !hasFirstFrame(sub))
-                continue;
-            copyName(s_clips[s_clip_count].name, BV_NAME_MAX, ent->d_name);
-            copyName(s_clips[s_clip_count].label, BV_LABEL_MAX, ent->d_name);
-            s_clip_count++;
-        }
-        closedir(d);
-    }
-
-    if (s_clip_count > 1)
-        qsort(s_clips, (size_t)s_clip_count, sizeof(BvClip), cmpClip);
-
-    if (hasFirstFrame(root) && s_clip_count < BV_MAX_CLIPS) {
-        copyName(s_clips[s_clip_count].name, BV_NAME_MAX, SWITCH2_BOOTVIDEO_ROOT);
-        copyName(s_clips[s_clip_count].label, BV_LABEL_MAX, "Default");
-        s_clip_count++;
-    }
+    joinPath(root, name, out, sz);
 }
-
-/* Works out which clip plays, and points the frame paths at it. */
-static void resolveClip(const char *want) {
-    buildClipList();
-
-    const char *pick = want ? want : "";
-
-    if (!pick[0]) {
-        /* Nothing chosen: the first clip on the card. */
-        if (s_clip_count > 0)
-            pick = s_clips[0].name;
-    } else if (!strcmp(pick, SWITCH2_BOOTVIDEO_RANDOM)) {
-        /* Only clips with something to play are candidates. */
-        const char *candidates[BV_MAX_CLIPS];
-        int n = 0;
-        for (int i = 0; i < s_clip_count; i++) {
-            char dir[FS_MAX_PATH];
-            clipDirOf(s_clips[i].name, dir, sizeof(dir));
-            if (countFramesIn(dir) > 0)
-                candidates[n++] = s_clips[i].name;
-        }
-        if (n > 0)
-            pick = candidates[rand() % n];
-        else if (s_clip_count > 0)
-            pick = s_clips[0].name;
-    }
-
-    /* A clip that has been renamed or removed falls back to the first one. */
-    bool found = false;
-    for (int i = 0; i < s_clip_count; i++) {
-        if (!strcmp(s_clips[i].name, pick)) {
-            found = true;
-            break;
-        }
-    }
-    if (!found && s_clip_count > 0)
-        pick = s_clips[0].name;
-
-    copyName(s_clip_setting, BV_NAME_MAX, pick);
-    clipDirOf(pick, s_clip_dir, sizeof(s_clip_dir));
-    s_clip_dir_set = true;
-    s_frames = -1;
-
-    s_clip_label[0] = '\0';
-    for (int i = 0; i < s_clip_count; i++) {
-        if (!strcmp(s_clips[i].name, pick)) {
-            copyName(s_clip_label, BV_LABEL_MAX, s_clips[i].label);
-            break;
-        }
-    }
-
-    /* The clip's own audio, when the video it came from had a track. */
-    s_audio_path[0] = '\0';
-    char audio[FS_MAX_PATH];
-    joinPath(s_clip_dir, BV_AUDIO_NAME, audio, sizeof(audio));
-    FILE *af = fopen(audio, "rb");
-    if (af) {
-        fclose(af);
-        copyName(s_audio_path, sizeof(s_audio_path), audio);
-    }
-}
-
-/* --- Manifest ------------------------------------------------------------- */
-
-static char *trim(char *s) {
-    while (*s == ' ' || *s == '\t')
-        s++;
-    size_t n = strlen(s);
-    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t'))
-        s[--n] = '\0';
-    return s;
-}
-
-static bool readManifestIn(const char *dir, BvManifest *m) {
-    memset(m, 0, sizeof(*m));
-    char path[FS_MAX_PATH];
-    manifestPathIn(dir, path, sizeof(path));
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return false;
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        char *eq = strchr(line, '=');
-        if (!eq)
-            continue;
-        *eq = '\0';
-        char *key = trim(line);
-        char *val = trim(eq + 1);
-        if (!strcmp(key, "source"))      snprintf(m->source, sizeof(m->source), "%s", val);
-        else if (!strcmp(key, "size"))   m->size = atoll(val);
-        else if (!strcmp(key, "frames")) m->frames = atoi(val);
-        else if (!strcmp(key, "fps"))    m->fps = atof(val);
-        else if (!strcmp(key, "width"))  m->width = atoi(val);
-        else if (!strcmp(key, "height")) m->height = atoi(val);
-    }
-    fclose(f);
-    return m->frames > 0;
-}
-
-static void writeManifestIn(const char *dir, const char *source, long long size,
-                            int frames, double fps, int w, int h) {
-    char path[FS_MAX_PATH];
-    manifestPathIn(dir, path, sizeof(path));
-    FILE *f = fopen(path, "wb");
-    if (!f)
-        return;
-    fprintf(f, "source=%s\n", source);
-    fprintf(f, "size=%lld\n", size);
-    fprintf(f, "frames=%d\n", frames);
-    fprintf(f, "fps=%.4f\n", fps);
-    fprintf(f, "width=%d\n", w);
-    fprintf(f, "height=%d\n", h);
-    fclose(f);
-}
-
-/* --- Source video discovery ----------------------------------------------- */
 
 static bool hasExtCI(const char *name, const char *ext) {
     size_t nl = strlen(name);
@@ -471,8 +191,8 @@ static bool hasExtCI(const char *name, const char *ext) {
 
 static bool isVideoName(const char *name) {
     static const char *const kExts[] = {
-        ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi",
-        ".ts", ".h264", ".264", ".mpg", ".mpeg", ".flv", ".wmv",
+        ".mp4", ".mov", ".m4v", ".mkv", ".webm",
+        ".avi", ".ts",  ".mpg", ".mpeg", ".flv", ".wmv",
     };
     for (size_t i = 0; i < BV_COUNTOF(kExts); i++) {
         if (hasExtCI(name, kExts[i]))
@@ -481,388 +201,721 @@ static bool isVideoName(const char *name) {
     return false;
 }
 
-/* The file name without its extension, usable as a folder name. */
-static bool stemOf(const char *name, char *out, size_t sz) {
-    const char *dot = strrchr(name, '.');
-    size_t len = dot ? (size_t)(dot - name) : strlen(name);
-    if (len == 0 || len >= sz || name[0] == '.')
-        return false;
-    for (size_t i = 0; i < len; i++) {
-        const char c = name[i];
-        if (c == '/' || c == '\\' || c == ':')
-            return false;
-        out[i] = c;
-    }
-    out[len] = '\0';
-    return true;
+static int cmpClipName(const void *a, const void *b) {
+    return strcasecmp((const char *)a, (const char *)b);
 }
 
-/* True when the frames in `dir` no longer match the video they came from. */
-static bool needsConversion(const char *dir, const char *video_name,
-                            const char *video_path) {
-    BvManifest m;
-    if (!readManifestIn(dir, &m))
-        return true;                        /* never converted */
-    if (strcmp(m.source, video_name) != 0)
-        return true;                        /* a different video */
-    long long sz = fileSize(video_path);
-    if (sz > 0 && sz != m.size)
-        return true;                        /* same name, new contents */
-    if (countFramesIn(dir) < m.frames)
-        return true;                        /* frames went missing */
-    return false;
-}
+static void scanClips(void) {
+    s_clip_count = 0;
 
-/* Finds the first video that still has to be turned into frames. A video loose
- * in the bootvideo folder becomes a clip named after the file; one inside a
- * clip folder converts into that folder. */
-static bool findPendingSource(BvSource *out) {
-    char root[FS_MAX_PATH];
+    char root[BV_PATH_MAX];
     rootPath(root, sizeof(root));
 
     DIR *d = opendir(root);
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            if (ent->d_name[0] == '.' || !isVideoName(ent->d_name))
-                continue;
-            char stem[BV_NAME_MAX];
-            if (!stemOf(ent->d_name, stem, sizeof(stem)))
-                continue;
-            char dir[FS_MAX_PATH];
-            clipDirOf(stem, dir, sizeof(dir));
-            char path[FS_MAX_PATH];
-            joinPath(root, ent->d_name, path, sizeof(path));
-            if (!needsConversion(dir, ent->d_name, path))
-                continue;
-            copyName(out->video_name, sizeof(out->video_name), ent->d_name);
-            copyName(out->video_path, sizeof(out->video_path), path);
-            copyName(out->out_dir, sizeof(out->out_dir), dir);
-            copyName(out->clip_name, sizeof(out->clip_name), stem);
-            out->size = fileSize(path);
-            closedir(d);
-            return true;
-        }
-        closedir(d);
+    if (!d)
+        return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && s_clip_count < BV_MAX_CLIPS) {
+        if (ent->d_name[0] == '.')
+            continue;
+        if (strlen(ent->d_name) >= BV_NAME_MAX)
+            continue;
+        if (!isVideoName(ent->d_name))
+            continue;
+        char full[BV_PATH_MAX];
+        joinPath(root, ent->d_name, full, sizeof(full));
+        struct stat st;
+        if (stat(full, &st) != 0 || S_ISDIR(st.st_mode))
+            continue;
+        copyStr(s_clips[s_clip_count], BV_NAME_MAX, ent->d_name);
+        s_clip_count++;
+    }
+    closedir(d);
+
+    if (s_clip_count > 1)
+        qsort(s_clips, (size_t)s_clip_count, BV_NAME_MAX, cmpClipName);
+}
+
+static void resolveClipName(const char *want, bool pick_random) {
+    copyStr(s_clip_setting, BV_NAME_MAX, want ? want : "");
+
+    if (s_clip_count == 0) {
+        s_active_clip[0] = '\0';
+        return;
     }
 
-    /* The root clip is the folder just scanned, so it is skipped here. */
+    if (!s_clip_setting[0]) {
+        copyStr(s_active_clip, BV_NAME_MAX, s_clips[0]);
+        return;
+    }
+
+    if (strcmp(s_clip_setting, SWITCH2_BOOTVIDEO_RANDOM) == 0) {
+        if (pick_random || !s_active_clip[0]) {
+            copyStr(s_active_clip, BV_NAME_MAX, s_clips[rand() % s_clip_count]);
+            return;
+        }
+        /* Keep existing resolved clip if it is still on SD. */
+        for (int i = 0; i < s_clip_count; i++) {
+            if (strcmp(s_clips[i], s_active_clip) == 0)
+                return;
+        }
+        copyStr(s_active_clip, BV_NAME_MAX, s_clips[rand() % s_clip_count]);
+        return;
+    }
+
     for (int i = 0; i < s_clip_count; i++) {
-        if (!strcmp(s_clips[i].name, SWITCH2_BOOTVIDEO_ROOT))
-            continue;
-        char dir[FS_MAX_PATH];
-        clipDirOf(s_clips[i].name, dir, sizeof(dir));
-        DIR *cd = opendir(dir);
-        if (!cd)
-            continue;
-        struct dirent *ent;
-        while ((ent = readdir(cd)) != NULL) {
-            if (ent->d_name[0] == '.' || !isVideoName(ent->d_name))
-                continue;
-            char path[FS_MAX_PATH];
-            joinPath(dir, ent->d_name, path, sizeof(path));
-            if (!needsConversion(dir, ent->d_name, path))
-                continue;
-            copyName(out->video_name, sizeof(out->video_name), ent->d_name);
-            copyName(out->video_path, sizeof(out->video_path), path);
-            copyName(out->out_dir, sizeof(out->out_dir), dir);
-            copyName(out->clip_name, sizeof(out->clip_name), s_clips[i].name);
-            out->size = fileSize(path);
-            closedir(cd);
-            return true;
+        if (strcmp(s_clips[i], s_clip_setting) == 0) {
+            copyStr(s_active_clip, BV_NAME_MAX, s_clips[i]);
+            return;
         }
-        closedir(cd);
     }
-    return false;
+
+    copyStr(s_active_clip, BV_NAME_MAX, s_clips[0]);
 }
 
-/* --- Playback ------------------------------------------------------------- */
+/* --- Session State (FirstOpening) ----------------------------------------- */
 
-static bool probeFrameSize(int index, int *w, int *h) {
-    char path[FS_MAX_PATH];
-    framePath(index, path, sizeof(path));
-
+static bool shouldPlayFirstOpening(void) {
+    char path[BV_PATH_MAX];
+    statePath(path, sizeof(path));
     FILE *f = fopen(path, "rb");
+    const u64 now = armGetSystemTick();
     if (!f)
-        return false;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return false;
-    }
-    const long size = ftell(f);
-    if (size <= 0 || size > BV_MAX_FILE) {
-        fclose(f);
-        return false;
-    }
-    fseek(f, 0, SEEK_SET);
-    uint8_t *buf = malloc((size_t)size);
-    if (!buf) {
-        fclose(f);
-        return false;
-    }
-    const size_t got = fread(buf, 1, (size_t)size, f);
+        return true;
+    unsigned long long stored = 0;
+    if (fscanf(f, "%llu", &stored) != 1)
+        stored = 0;
     fclose(f);
-    if (got != (size_t)size) {
-        free(buf);
-        return false;
-    }
-    int subsamp = 0, cs = 0;
-    const bool ok = tjDecompressHeader3(s_tj, buf, (unsigned long)size,
-                                        w, h, &subsamp, &cs) == 0;
-    free(buf);
-    return ok && *w > 0 && *h > 0;
+    return now < (u64)stored;
 }
 
-static bool loadFrame(int index) {
-    char path[FS_MAX_PATH];
-    framePath(index, path, sizeof(path));
-
-    FILE *f = fopen(path, "rb");
+static void markPlayed(void) {
+    char path[BV_PATH_MAX];
+    statePath(path, sizeof(path));
+    FILE *f = fopen(path, "wb");
     if (!f)
-        return false;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return false;
-    }
-    const long size = ftell(f);
-    if (size <= 0 || size > BV_MAX_FILE) {
-        fclose(f);
-        return false;
-    }
-    fseek(f, 0, SEEK_SET);
-    uint8_t *filebuf = malloc((size_t)size);
-    if (!filebuf) {
-        fclose(f);
-        return false;
-    }
-    const size_t got = fread(filebuf, 1, (size_t)size, f);
+        return;
+    fprintf(f, "%llu\n", (unsigned long long)armGetSystemTick());
     fclose(f);
-    if (got != (size_t)size) {
-        free(filebuf);
+}
+
+/* --- Stdio AVIO Backend --------------------------------------------------- */
+
+static int ioRead(void *opaque, uint8_t *buf, int buf_size) {
+    BvIo *io = (BvIo *)opaque;
+    size_t got = fread(buf, 1, (size_t)buf_size, io->fp);
+    if (got == 0) {
+        if (ferror(io->fp))
+            return AVERROR(EIO);
+        return AVERROR_EOF;
+    }
+    return (int)got;
+}
+
+static int64_t ioSeek(void *opaque, int64_t offset, int whence) {
+    BvIo *io = (BvIo *)opaque;
+    if (whence & AVSEEK_SIZE)
+        return io->size;
+    whence &= ~AVSEEK_FORCE;
+
+    int std_whence;
+    switch (whence) {
+    case SEEK_SET: std_whence = SEEK_SET; break;
+    case SEEK_CUR: std_whence = SEEK_CUR; break;
+    case SEEK_END: std_whence = SEEK_END; break;
+    default:       return AVERROR(EINVAL);
+    }
+
+    if (fseek(io->fp, (long)offset, std_whence) != 0)
+        return AVERROR(EIO);
+    long pos = ftell(io->fp);
+    return (pos < 0) ? AVERROR(EIO) : (int64_t)pos;
+}
+
+static void closeIo(void) {
+    if (s_avio) {
+        s_avio->opaque = NULL;
+        avio_context_free(&s_avio);
+    }
+    if (s_io) {
+        if (s_io->fp)
+            fclose(s_io->fp);
+        free(s_io);
+        s_io = NULL;
+    }
+}
+
+static bool openThroughStdio(const char *video_path) {
+    BvIo *io = calloc(1, sizeof(BvIo));
+    if (!io)
+        return false;
+    s_io = io;
+
+    io->fp = fopen(video_path, "rb");
+    if (!io->fp)
+        return false;
+    if (fseek(io->fp, 0, SEEK_END) != 0)
+        return false;
+    io->size = (int64_t)ftell(io->fp);
+    rewind(io->fp);
+    if (io->size <= 0)
+        return false;
+
+    uint8_t *buf = av_malloc(BV_IO_BUF);
+    if (!buf)
+        return false;
+    s_avio = avio_alloc_context(buf, BV_IO_BUF, 0, io, ioRead, NULL, ioSeek);
+    if (!s_avio) {
+        av_free(buf);
         return false;
     }
 
-    int w = 0, h = 0, subsamp = 0, cs = 0;
-    bool ok = tjDecompressHeader3(s_tj, filebuf, (unsigned long)size,
-                                  &w, &h, &subsamp, &cs) == 0;
-    /* The surface is fixed, so a frame of another size cannot be shown. */
-    if (ok && (w != s_w || h != s_h))
-        ok = false;
-    if (ok)
-        ok = tjDecompress2(s_tj, filebuf, (unsigned long)size, s_rgba,
-                           s_w, s_w * 4, s_h, TJPF_RGBA,
-                           TJFLAG_FASTDCT) == 0;
-    free(filebuf);
-    if (!ok)
+    s_fmt = avformat_alloc_context();
+    if (!s_fmt)
         return false;
+    s_fmt->pb = s_avio;
+    s_fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
 
-    void *dst = renderBackendUpload(s_tex, 0, 0, s_w, s_h);
-    if (!dst)
+    if (avformat_open_input(&s_fmt, NULL, NULL, NULL) < 0)
         return false;
-    memcpy(dst, s_rgba, (size_t)s_w * (size_t)s_h * 4);
     return true;
 }
 
-static void releaseSurface(void) {
+static bool openThroughFileProtocol(const char *video_path) {
+    char url[BV_PATH_MAX + 16];
+    snprintf(url, sizeof(url), "file:%s", video_path);
+    s_fmt = NULL;
+    if (avformat_open_input(&s_fmt, url, NULL, NULL) < 0) {
+        if (s_fmt) {
+            avformat_close_input(&s_fmt);
+            s_fmt = NULL;
+        }
+        return false;
+    }
+    return true;
+}
+
+/* --- Packet Queues & Cleanup ---------------------------------------------- */
+
+static void clearPacketQueues(void) {
+    while (s_vq_count > 0) {
+        av_packet_free(&s_vq[s_vq_head]);
+        s_vq_head = (s_vq_head + 1) % BV_VQ_CAP;
+        s_vq_count--;
+    }
+    s_vq_head = s_vq_tail = 0;
+
+    while (s_aq_count > 0) {
+        av_packet_free(&s_aq[s_aq_head]);
+        s_aq_head = (s_aq_head + 1) % BV_AQ_CAP;
+        s_aq_count--;
+    }
+    s_aq_head = s_aq_tail = 0;
+}
+
+static void closeAudioOnly(void) {
+    if (s_swr)
+        swr_free(&s_swr);
+    if (s_aframe)
+        av_frame_free(&s_aframe);
+    if (s_adec)
+        avcodec_free_context(&s_adec);
+    free(s_apcm);
+    s_apcm = NULL;
+    s_apcm_off = 0;
+    s_apcm_len = 0;
+    s_astream = -1;
+    s_has_audio = false;
+    s_audio_eof = true;
+}
+
+static void closeStream(void) {
+    switch2ClipAudioStop();
+
     if (s_tex != RenderTexture_None) {
         renderBackendReleaseTexture(s_tex);
         s_tex = RenderTexture_None;
     }
-    if (s_tj) {
-        tjDestroy(s_tj);
-        s_tj = NULL;
+
+    clearPacketQueues();
+
+    if (s_sws) {
+        sws_freeContext(s_sws);
+        s_sws = NULL;
     }
+    s_sws_w = 0;
+    s_sws_h = 0;
+    s_sws_fmt = -1;
+
+    closeAudioOnly();
+
+    if (s_vframe)
+        av_frame_free(&s_vframe);
+    if (s_upload_frame)
+        av_frame_free(&s_upload_frame);
+    if (s_vdec)
+        avcodec_free_context(&s_vdec);
+    if (s_fmt)
+        avformat_close_input(&s_fmt);
+    closeIo();
+
     free(s_rgba);
     s_rgba = NULL;
-    s_cur = -1;
+
+    s_vstream = -1;
+    s_w = s_h = 0;
+    s_fit_w = s_fit_h = 0;
+    s_fit_x = s_fit_y = 0;
+    s_playing = false;
+    s_start_tick = 0;
+    s_demux_eof = false;
+    s_v_flushed = false;
+    s_a_flushed = false;
+    s_video_eof = false;
+    s_vframe_idx = 0;
+    s_vpts_base_set = false;
+    s_vpts_base = 0.0;
+    s_last_vpts_sec = 0.0;
+    s_has_next_vframe = false;
+    s_next_vpts_sec = 0.0;
+    s_eof_recorded = false;
+    s_eof_elapsed = 0.0;
 }
 
-static bool startPlayback(void) {
-    if (s_phase != BvPhase_Idle)
+/* --- Demux & Decode ------------------------------------------------------- */
+
+static void demuxFill(void) {
+    while (!s_demux_eof && s_vq_count < BV_VQ_CAP && s_aq_count < BV_AQ_CAP) {
+        AVPacket *pkt = av_packet_alloc();
+        if (!pkt)
+            break;
+
+        int rc = av_read_frame(s_fmt, pkt);
+        if (rc < 0) {
+            av_packet_free(&pkt);
+            s_demux_eof = true;
+            break;
+        }
+
+        if (pkt->stream_index == s_vstream) {
+            s_vq[s_vq_tail] = pkt;
+            s_vq_tail = (s_vq_tail + 1) % BV_VQ_CAP;
+            s_vq_count++;
+        } else if (s_adec && s_has_audio && pkt->stream_index == s_astream) {
+            s_aq[s_aq_tail] = pkt;
+            s_aq_tail = (s_aq_tail + 1) % BV_AQ_CAP;
+            s_aq_count++;
+        } else {
+            av_packet_free(&pkt);
+        }
+    }
+}
+
+static bool flushPendingPcm(void) {
+    while (s_apcm_off < s_apcm_len) {
+        uint32_t pushed = switch2ClipAudioPush(s_apcm + s_apcm_off * BV_AUDIO_CHANNELS,
+                                               s_apcm_len - s_apcm_off);
+        if (pushed == 0)
+            return false;
+        s_apcm_off += pushed;
+    }
+    s_apcm_off = 0;
+    s_apcm_len = 0;
+    return true;
+}
+
+static bool pushConvertedPcm(const uint8_t *const *in_data, int in_samples) {
+    uint8_t *out[1] = { (uint8_t *)s_apcm };
+    int got = swr_convert(s_swr, out, BV_APCM_CAP, (BvSwrIn)in_data, in_samples);
+    if (got <= 0)
+        return true;
+
+    s_apcm_off = 0;
+    s_apcm_len = (uint32_t)got;
+    return flushPendingPcm();
+}
+
+static void pumpAudio(void) {
+    if (!s_has_audio || !s_adec || s_audio_eof)
+        return;
+
+    if (!flushPendingPcm())
+        return;
+
+    while (!s_audio_eof && switch2ClipAudioQueuedFrames() < 24000) {
+        if (switch2ClipAudioFreeFrames() < 4096)
+            break;
+
+        int rc = avcodec_receive_frame(s_adec, s_aframe);
+        if (rc == 0) {
+            bool pushed_all = pushConvertedPcm((const uint8_t *const *)s_aframe->data,
+                                               s_aframe->nb_samples);
+            av_frame_unref(s_aframe);
+            if (!pushed_all)
+                break;
+
+            /* If the resampler still holds >= BV_APCM_CAP delayed output samples,
+             * keep draining before requesting another frame. */
+            while (swr_get_out_samples(s_swr, 0) >= BV_APCM_CAP) {
+                if (!pushConvertedPcm(NULL, 0))
+                    return;
+            }
+            continue;
+        }
+
+        if (rc == AVERROR_EOF) {
+            for (int i = 0; i < 8; i++) {
+                if (!pushConvertedPcm(NULL, 0))
+                    return;
+                if (swr_get_out_samples(s_swr, 0) == 0)
+                    break;
+            }
+            s_audio_eof = true;
+            switch2ClipAudioMarkEof();
+            break;
+        }
+
+        if (rc != AVERROR(EAGAIN)) {
+            s_audio_eof = true;
+            switch2ClipAudioMarkEof();
+            break;
+        }
+
+        if (s_aq_count == 0 && !s_demux_eof)
+            demuxFill();
+
+        if (s_aq_count > 0) {
+            AVPacket *pkt = s_aq[s_aq_head];
+            int src = avcodec_send_packet(s_adec, pkt);
+            if (src != AVERROR(EAGAIN)) {
+                av_packet_free(&s_aq[s_aq_head]);
+                s_aq_head = (s_aq_head + 1) % BV_AQ_CAP;
+                s_aq_count--;
+            } else {
+                break;
+            }
+        } else if (s_demux_eof && !s_a_flushed) {
+            avcodec_send_packet(s_adec, NULL);
+            s_a_flushed = true;
+        } else {
+            break;
+        }
+    }
+}
+
+static bool decodeNextVideoFrame(double *out_pts_sec) {
+    if (!s_vdec || s_video_eof)
         return false;
 
-    const int frames = countFrames();
-    if (frames <= 0)
+    for (;;) {
+        int rc = avcodec_receive_frame(s_vdec, s_vframe);
+        if (rc == 0) {
+            int64_t ts = s_vframe->best_effort_timestamp;
+            if (ts == AV_NOPTS_VALUE)
+                ts = s_vframe->pts;
+            double raw = (ts != AV_NOPTS_VALUE)
+                ? ((double)ts * s_vtb)
+                : ((double)s_vframe_idx / s_fps);
+
+            if (!s_vpts_base_set) {
+                s_vpts_base = raw;
+                s_vpts_base_set = true;
+                s_last_vpts_sec = 0.0;
+                *out_pts_sec = 0.0;
+            } else {
+                double norm = raw - s_vpts_base;
+                if (norm <= s_last_vpts_sec)
+                    norm = s_last_vpts_sec + (1.0 / s_fps);
+                s_last_vpts_sec = norm;
+                *out_pts_sec = norm;
+            }
+            s_vframe_idx++;
+            return true;
+        }
+
+        if (rc == AVERROR_EOF || (rc < 0 && rc != AVERROR(EAGAIN))) {
+            s_video_eof = true;
+            return false;
+        }
+
+        if (s_vq_count == 0 && !s_demux_eof)
+            demuxFill();
+
+        if (s_vq_count > 0) {
+            AVPacket *pkt = s_vq[s_vq_head];
+            int src = avcodec_send_packet(s_vdec, pkt);
+            if (src != AVERROR(EAGAIN)) {
+                av_packet_free(&s_vq[s_vq_head]);
+                s_vq_head = (s_vq_head + 1) % BV_VQ_CAP;
+                s_vq_count--;
+            } else {
+                return false;
+            }
+        } else if (s_demux_eof && !s_v_flushed) {
+            avcodec_send_packet(s_vdec, NULL);
+            s_v_flushed = true;
+        } else {
+            return false;
+        }
+    }
+}
+
+static bool uploadVideoFrame(const AVFrame *f) {
+    if (!f || !s_rgba || s_tex == RenderTexture_None || f->width <= 0 || f->height <= 0)
         return false;
 
-    s_tj = tjInitDecompress();
-    if (!s_tj) {
-        writeLog("playback: cannot start the JPEG decoder");
-        return false;
+    if (!s_sws || s_sws_w != f->width || s_sws_h != f->height || s_sws_fmt != f->format) {
+        if (s_sws)
+            sws_freeContext(s_sws);
+        s_sws = sws_getContext(f->width, f->height, (enum AVPixelFormat)f->format,
+                               s_fit_w, s_fit_h, AV_PIX_FMT_RGBA,
+                               SWS_BILINEAR, NULL, NULL, NULL);
+        if (!s_sws)
+            return false;
+        s_sws_w = f->width;
+        s_sws_h = f->height;
+        s_sws_fmt = f->format;
     }
 
-    /* The manifest records the rate; the first frame gives the size, which is
-     * what the surface actually has to match. */
-    double fps = BV_FPS_DEFAULT;
-    BvManifest m;
-    if (readManifestIn(clipDir(), &m) && m.fps > 0.0)
-        fps = m.fps;
-    if (!(fps > 1.0) || fps > 120.0)
-        fps = BV_FPS_DEFAULT;
+    uint8_t *dst[4] = {
+        s_rgba + (size_t)s_fit_y * (size_t)s_w * 4 + (size_t)s_fit_x * 4,
+        NULL, NULL, NULL,
+    };
+    int dst_stride[4] = { s_w * 4, 0, 0, 0 };
+    sws_scale(s_sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height,
+              dst, dst_stride);
 
-    int w = 0, h = 0;
-    if (!probeFrameSize(0, &w, &h)) {
-        writeLog("playback: frame_0000.jpg is unreadable in %s", s_clip_label);
-        releaseSurface();
+    void *gpu_dst = renderBackendUpload(s_tex, 0, 0, (uint32_t)s_w, (uint32_t)s_h);
+    if (!gpu_dst)
         return false;
+    memcpy(gpu_dst, s_rgba, (size_t)s_w * (size_t)s_h * 4);
+    return true;
+}
+
+static void openOptionalAudio(void) {
+    if (!s_audio_enabled || !s_fmt)
+        return;
+
+    BvCodec *acodec = NULL;
+    s_astream = av_find_best_stream(s_fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &acodec, 0);
+    if (s_astream < 0 || !acodec)
+        return;
+
+    s_adec = avcodec_alloc_context3(acodec);
+    if (!s_adec)
+        goto fail;
+    if (avcodec_parameters_to_context(s_adec, s_fmt->streams[s_astream]->codecpar) < 0)
+        goto fail;
+    s_adec->thread_count = 1;
+    if (avcodec_open2(s_adec, acodec, NULL) < 0)
+        goto fail;
+
+    s_aframe = av_frame_alloc();
+    s_apcm = malloc((size_t)BV_APCM_CAP * BV_AUDIO_CHANNELS * sizeof(int16_t));
+    if (!s_aframe || !s_apcm)
+        goto fail;
+
+#if LIBAVUTIL_VERSION_MAJOR >= 58
+    AVChannelLayout in_layout;
+    if (s_adec->ch_layout.nb_channels > 0)
+        av_channel_layout_copy(&in_layout, &s_adec->ch_layout);
+    else
+        av_channel_layout_default(&in_layout, BV_AUDIO_CHANNELS);
+    AVChannelLayout out_layout;
+    av_channel_layout_default(&out_layout, BV_AUDIO_CHANNELS);
+
+    int rc = swr_alloc_set_opts2(&s_swr, &out_layout, AV_SAMPLE_FMT_S16, BV_AUDIO_RATE,
+                                 &in_layout, s_adec->sample_fmt, s_adec->sample_rate, 0, NULL);
+    av_channel_layout_uninit(&in_layout);
+    av_channel_layout_uninit(&out_layout);
+    if (rc < 0 || !s_swr || swr_init(s_swr) < 0)
+        goto fail;
+#else
+    int64_t in_layout = (s_adec->channel_layout != 0)
+        ? (int64_t)s_adec->channel_layout
+        : av_get_default_channel_layout(s_adec->channels > 0 ? s_adec->channels : BV_AUDIO_CHANNELS);
+    s_swr = swr_alloc_set_opts(NULL, AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S16, BV_AUDIO_RATE,
+                               in_layout, s_adec->sample_fmt, s_adec->sample_rate, 0, NULL);
+    if (!s_swr || swr_init(s_swr) < 0)
+        goto fail;
+#endif
+
+    s_has_audio = true;
+    s_audio_eof = false;
+    switch2ClipAudioStart(s_audio_vol);
+    if (!switch2ClipAudioActive())
+        goto fail;
+    return;
+
+fail:
+    closeAudioOnly();
+}
+
+static bool openStream(const char *video_path) {
+    closeStream();
+    av_log_set_level(AV_LOG_ERROR);
+
+    if (!openThroughStdio(video_path)) {
+        closeIo();
+        if (s_fmt) {
+            avformat_close_input(&s_fmt);
+            s_fmt = NULL;
+        }
+        if (!openThroughFileProtocol(video_path))
+            goto fail;
     }
 
+    if (avformat_find_stream_info(s_fmt, NULL) < 0)
+        goto fail;
+
+    BvCodec *vcodec = NULL;
+    s_vstream = av_find_best_stream(s_fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &vcodec, 0);
+    if (s_vstream < 0 || !vcodec)
+        goto fail;
+
+    AVStream *vst = s_fmt->streams[s_vstream];
+    s_vdec = avcodec_alloc_context3(vcodec);
+    if (!s_vdec)
+        goto fail;
+    if (avcodec_parameters_to_context(s_vdec, vst->codecpar) < 0)
+        goto fail;
+    s_vdec->thread_count = 4;
+    if (avcodec_open2(s_vdec, vcodec, NULL) < 0)
+        goto fail;
+
+    const int src_w = s_vdec->width;
+    const int src_h = s_vdec->height;
+    if (src_w <= 0 || src_h <= 0)
+        goto fail;
+
+    /* Cap 16:9 presentation canvas at 1080p and letterbox preserving DAR. */
+    int h = (src_h < BV_MAX_H) ? src_h : BV_MAX_H;
+    h &= ~1;
+    if (h < 2)
+        h = 2;
+    int w = (int)((double)h * 16.0 / 9.0 + 0.5) & ~1;
+    if (w < 2)
+        w = 2;
     s_w = w;
     s_h = h;
+
+    AVRational sar = av_guess_sample_aspect_ratio(s_fmt, vst, NULL);
+    double dar_w = (double)src_w;
+    if (sar.num > 0 && sar.den > 0)
+        dar_w = (double)src_w * av_q2d(sar);
+    double scale_x = (double)w / dar_w;
+    double scale_y = (double)h / (double)src_h;
+    double sc = (scale_x < scale_y) ? scale_x : scale_y;
+    s_fit_w = (int)(dar_w * sc + 0.5) & ~1;
+    s_fit_h = (int)((double)src_h * sc + 0.5) & ~1;
+    if (s_fit_w > w) s_fit_w = w;
+    if (s_fit_h > h) s_fit_h = h;
+    if (s_fit_w < 2) s_fit_w = 2;
+    if (s_fit_h < 2) s_fit_h = 2;
+    s_fit_x = ((w - s_fit_w) / 2) & ~1;
+    s_fit_y = ((h - s_fit_h) / 2) & ~1;
+
+    AVRational fr = av_guess_frame_rate(s_fmt, vst, NULL);
+    double fps = (fr.num > 0 && fr.den > 0) ? av_q2d(fr) : 30.0;
+    if (!(fps > 0.1) || fps > 240.0)
+        fps = 30.0;
     s_fps = fps;
-    s_frames = frames;
+    s_vtb = (vst->time_base.num > 0 && vst->time_base.den > 0)
+        ? av_q2d(vst->time_base)
+        : (1.0 / s_fps);
 
-    s_rgba = malloc((size_t)s_w * (size_t)s_h * 4);
-    s_tex = renderBackendCreateTexture(s_w, s_h, RenderTextureFormat_Rgba8,
+    s_rgba = calloc(1, (size_t)s_w * (size_t)s_h * 4);
+    s_vframe = av_frame_alloc();
+    s_upload_frame = av_frame_alloc();
+    s_tex = renderBackendCreateTexture((uint32_t)s_w, (uint32_t)s_h,
+                                       RenderTextureFormat_Rgba8,
                                        RenderTextureFilter_Linear);
-    if (!s_rgba || s_tex == RenderTexture_None || !loadFrame(0)) {
-        writeLog("playback: cannot build the %dx%d surface", s_w, s_h);
-        releaseSurface();
-        return false;
-    }
+    if (!s_rgba || !s_vframe || !s_upload_frame || s_tex == RenderTexture_None)
+        goto fail;
 
-    s_cur = 0;
-    s_start = armGetSystemTick();
-    s_phase = BvPhase_Playing;
-    /* Recorded now, not at the end: a clip the player skips still counts as
-     * played for this session. */
-    markPlayed();
+    openOptionalAudio();
+
+    /* Prime frame 0 and audio ring buffer before showing the clip. */
+    demuxFill();
+    double first_pts = 0.0;
+    if (!decodeNextVideoFrame(&first_pts) || !uploadVideoFrame(s_vframe)) {
+        av_frame_unref(s_vframe);
+        goto fail;
+    }
+    av_frame_unref(s_vframe);
+    pumpAudio();
+
+    s_start_tick = armGetSystemTick();
+    s_playing = true;
     return true;
+
+fail:
+    closeStream();
+    return false;
 }
 
-/* Plays the selected clip when the mode and the session say so. Used on an
- * ordinary launch, and as the fallback when a video could not be converted, so
- * a clip that already exists is never wasted. */
-static void playIfDue(void) {
-    if (s_mode == Switch2BootVideo_Never)
-        return;
-    if (s_phase != BvPhase_Idle)
-        return;
-    if (countFrames() <= 0)
-        return;
-    if (s_mode != Switch2BootVideo_Always && !shouldPlay())
-        return;
-    startPlayback();
-}
-
-/* --- Extraction ----------------------------------------------------------- */
-
-static bool beginExtraction(void) {
-    BvSource src;
-    if (!findPendingSource(&src)) {
-        writeLog("extract: no video file needs converting");
+static bool startPlayback(bool is_preview) {
+    if (s_playing || !s_active_clip[0])
         return false;
-    }
 
-    char root[FS_MAX_PATH];
-    rootPath(root, sizeof(root));
-    mkdir(root, 0777);
-    if (strcmp(src.out_dir, root) != 0)
-        mkdir(src.out_dir, 0777);
-
-    copyName(s_src_name, sizeof(s_src_name), src.video_name);
-    copyName(s_ex_dir, sizeof(s_ex_dir), src.out_dir);
-    s_src_size = src.size;
-
-    s_ex = bvExtractOpen(src.video_path, src.out_dir, BV_MAX_FRAMES, BV_FPS_MAX);
-    if (!s_ex) {
-        writeLog("extract: out of memory opening %s", src.video_name);
+    char path[BV_PATH_MAX];
+    clipFilePath(s_active_clip, path, sizeof(path));
+    if (!openStream(path))
         return false;
-    }
-    const char *err = bvExtractError(s_ex);
-    if (err && err[0]) {
-        writeLog("extract: %s: %s", src.video_name, err);
-        bvExtractClose(s_ex);
-        s_ex = NULL;
-        return false;
-    }
 
-    s_progress = 0.0f;
-    s_progress_done = 0;
-    s_progress_total = bvExtractExpectedFrames(s_ex);
-    s_phase = BvPhase_Extracting;
-    writeLog("extract: %s (%lld bytes) -> clip %s, %d frames at %.3f fps, %dx%d",
-             src.video_name, s_src_size, src.clip_name,
-             bvExtractExpectedFrames(s_ex), bvExtractFps(s_ex),
-             bvExtractWidth(s_ex), bvExtractHeight(s_ex));
+    if (!is_preview)
+        markPlayed();
     return true;
-}
-
-static void finishExtraction(BvExtractStatus status) {
-    const char *err = bvExtractError(s_ex);
-    const int written = bvExtractFrameCount(s_ex);
-    const double fps = bvExtractFps(s_ex);
-    const int w = bvExtractWidth(s_ex);
-    const int h = bvExtractHeight(s_ex);
-    bool ok = (status == BvExtract_Done) && written > 0 && !(err && err[0]);
-    if (status == BvExtract_Done && written <= 0) {
-        err = "no frames were produced";
-        ok = false;
-    }
-
-    if (ok) {
-        bvExtractTrimFrames(s_ex_dir, written);
-        writeManifestIn(s_ex_dir, s_src_name, s_src_size, written, fps, w, h);
-        writeLog("extract: ok, %d frames, %dx%d", written, w, h);
-    } else {
-        /* What was written is a whole clip of the new size, so drop the tail
-         * of the previous one rather than leave the two mixed. Nothing is
-         * removed when the run failed before writing a frame, which keeps a
-         * clip that already worked. */
-        if (written > 0)
-            bvExtractTrimFrames(s_ex_dir, written);
-        writeLog("extract: failed after %d frames: %s", written,
-                 (err && err[0]) ? err : "unknown error");
-    }
-
-    bvExtractClose(s_ex);
-    s_ex = NULL;
-    s_phase = BvPhase_Idle;
-    s_progress = 0.0f;
-    s_progress_done = 0;
-    s_progress_total = 0;
-
-    /* A clip may have appeared, and the frames may now match the video. */
-    resolveClip(s_clip_setting);
-
-    if (ok) {
-        /* A clip that has just been built plays straight away: the player
-         * asked for it and this is the first time the frames exist. */
-        if (s_mode != Switch2BootVideo_Never)
-            startPlayback();
-    } else {
-        /* The conversion did not work out, but a clip from before may still
-         * be there to play. */
-        playIfDue();
-    }
 }
 
 /* --- Public API ----------------------------------------------------------- */
 
-void switch2BootVideoPrepare(int mode, const char *clip) {
+void switch2BootVideoPrepare(int mode, const char *clip, bool audio_enabled, int volume_pct) {
     s_mode = mode;
-    copyName(s_clip_setting, BV_NAME_MAX, clip ? clip : "");
+    s_audio_enabled = audio_enabled;
+    s_audio_vol = (volume_pct < 0) ? 0 : (volume_pct > 100 ? 100 : volume_pct);
 
-    buildClipList();
+    scanClips();
+    resolveClipName(clip, true);
 
-    if (mode == Switch2BootVideo_Never) {
-        resolveClip(s_clip_setting);
+    if (s_clip_count == 0 || s_mode == Switch2BootVideo_Never)
         return;
-    }
-
-    BvSource src;
-    if (findPendingSource(&src)) {
-        /* Something has been dropped in that has not been converted yet. Say
-         * which clip it will become, then let the step loop do the work. */
-        copyName(s_src_name, sizeof(s_src_name), src.video_name);
-        s_src_size = src.size;
-        s_rebuild_pending = true;
-        resolveClip(s_clip_setting);
+    if (s_mode == Switch2BootVideo_FirstOpening && !shouldPlayFirstOpening())
         return;
-    }
 
-    resolveClip(s_clip_setting);
-    playIfDue();
+    startPlayback(false);
+}
+
+void switch2BootVideoRescan(void) {
+    scanClips();
+    resolveClipName(s_clip_setting, false);
+}
+
+void switch2BootVideoSetMode(int mode) {
+    s_mode = mode;
+}
+
+void switch2BootVideoSetAudio(bool enabled, int volume_pct) {
+    s_audio_enabled = enabled;
+    s_audio_vol = (volume_pct < 0) ? 0 : (volume_pct > 100 ? 100 : volume_pct);
+    if (s_playing && s_has_audio)
+        switch2ClipAudioSetVolume(s_audio_enabled ? s_audio_vol : 0);
+}
+
+void switch2BootVideoSelectClip(const char *clip) {
+    scanClips();
+    resolveClipName(clip, false);
+}
+
+bool switch2BootVideoPreview(const char *clip) {
+    if (s_playing)
+        return false;
+    scanClips();
+    resolveClipName(clip, true);
+    if (s_clip_count == 0 || !s_active_clip[0])
+        return false;
+    return startPlayback(true);
 }
 
 int switch2BootVideoClipCount(void) {
@@ -872,150 +925,79 @@ int switch2BootVideoClipCount(void) {
 const char *switch2BootVideoClipName(int index) {
     if (index < 0 || index >= s_clip_count)
         return "";
-    return s_clips[index].name;
+    return s_clips[index];
 }
 
-const char *switch2BootVideoClipLabel(int index) {
-    if (index < 0 || index >= s_clip_count)
-        return "";
-    return s_clips[index].label;
-}
-
-const char *switch2BootVideoActiveClipLabel(void) {
-    return s_clip_label;
-}
-
-const char *switch2BootVideoAudioPath(void) {
-    return s_audio_path;
-}
-
-void switch2BootVideoSelectClip(const char *name) {
-    copyName(s_clip_setting, BV_NAME_MAX, name ? name : "");
-
-    if (s_phase == BvPhase_Extracting)
-        return;
-
-    buildClipList();
-
-    BvSource src;
-    if (findPendingSource(&src)) {
-        s_rebuild_pending = true;
-        return;
-    }
-
-    resolveClip(s_clip_setting);
-    if (s_mode == Switch2BootVideo_Never)
-        return;
-    if (s_phase == BvPhase_Idle)
-        startPlayback();
-}
-
-bool switch2BootVideoBusy(void) {
-    return s_phase == BvPhase_Extracting || s_rebuild_pending;
-}
-
-void switch2BootVideoStep(void) {
-    if (s_rebuild_pending) {
-        s_rebuild_pending = false;
-        if (!beginExtraction()) {
-            /* There was nothing to convert after all, so carry on with the
-             * frames that are already there. */
-            resolveClip(s_clip_setting);
-            playIfDue();
-            return;
-        }
-    }
-    if (s_phase != BvPhase_Extracting || !s_ex)
-        return;
-
-    const BvExtractStatus status = bvExtractStep(s_ex, BV_SLICE_MS);
-
-    s_progress_done = bvExtractFrameCount(s_ex);
-    s_progress_total = bvExtractExpectedFrames(s_ex);
-    s_progress = (s_progress_total > 0)
-        ? (float)s_progress_done / (float)s_progress_total : 0.0f;
-    if (s_progress > 1.0f)
-        s_progress = 1.0f;
-
-    if (status == BvExtract_Running)
-        return;
-    finishExtraction(status);
-}
-
-float switch2BootVideoProgress(void) {
-    return s_progress;
-}
-
-int switch2BootVideoProgressDone(void) {
-    return s_progress_done;
-}
-
-int switch2BootVideoProgressTotal(void) {
-    return s_progress_total;
-}
-
-void switch2BootVideoCancelExtraction(void) {
-    s_rebuild_pending = false;
-    if (s_phase != BvPhase_Extracting)
-        return;
-    writeLog("extract: cancelled after %d frames", bvExtractFrameCount(s_ex));
-    bvExtractClose(s_ex);
-    s_ex = NULL;
-    s_phase = BvPhase_Idle;
-    s_progress = 0.0f;
-    s_progress_done = 0;
-    s_progress_total = 0;
-    resolveClip(s_clip_setting);
-}
-
-void switch2BootVideoRequestRebuild(void) {
-    s_rebuild_pending = true;
-}
-
-const char *switch2BootVideoSourceName(void) {
-    return s_src_name;
+const char *switch2BootVideoActiveClipName(void) {
+    return s_active_clip;
 }
 
 bool switch2BootVideoActive(void) {
-    return s_phase == BvPhase_Playing;
+    return s_playing;
 }
 
 void switch2BootVideoFrame(void) {
-    if (s_phase != BvPhase_Playing)
+    if (!s_playing)
         return;
 
     const u64 freq = armGetSystemTickFreq();
     const double elapsed = freq
-        ? (double)(armGetSystemTick() - s_start) / (double)freq
+        ? (double)(armGetSystemTick() - s_start_tick) / (double)freq
         : 0.0;
 
-    int want = (int)(elapsed * s_fps);
-    if (want < 0)
-        want = 0;
-    if (want >= s_frames)
-        want = s_frames - 1;
-    if (want != s_cur && loadFrame(want))
-        s_cur = want;
+    demuxFill();
+    pumpAudio();
 
+    bool need_upload = false;
+    for (int step = 0; step < 8; step++) {
+        if (!s_has_next_vframe && !s_video_eof) {
+            double pts = 0.0;
+            if (decodeNextVideoFrame(&pts)) {
+                s_next_vpts_sec = pts;
+                s_has_next_vframe = true;
+            }
+        }
+        if (!s_has_next_vframe)
+            break;
+        if (s_next_vpts_sec > elapsed + 0.004)
+            break;
+
+        av_frame_unref(s_upload_frame);
+        av_frame_move_ref(s_upload_frame, s_vframe);
+        need_upload = true;
+        s_has_next_vframe = false;
+
+        if (elapsed - s_next_vpts_sec <= 0.04)
+            break;
+    }
+
+    if (need_upload) {
+        uploadVideoFrame(s_upload_frame);
+        av_frame_unref(s_upload_frame);
+    }
+
+    renderRectF(0.0f, 0.0f, BV_SCREEN_W, BV_SCREEN_H, 0xff000000u);
     renderTextureF(s_tex, 0.0f, 0.0f, BV_SCREEN_W, BV_SCREEN_H);
 
-    const double total = (double)(s_frames + BV_TAIL_FRAMES) / s_fps;
-    if (elapsed > total)
+    if (elapsed >= BV_MAX_DURATION_S) {
         switch2BootVideoEnd();
+        return;
+    }
+
+    if (s_video_eof && !s_has_next_vframe) {
+        if (!s_eof_recorded) {
+            s_eof_recorded = true;
+            s_eof_elapsed = elapsed;
+        }
+        const double eof_dt = elapsed - s_eof_elapsed;
+        const bool audio_done = !s_has_audio || switch2ClipAudioQueuedFrames() == 0 || eof_dt >= 0.50;
+        if (eof_dt >= 0.12 && audio_done)
+            switch2BootVideoEnd();
+    }
 }
 
 void switch2BootVideoEnd(void) {
-    if (s_phase != BvPhase_Playing)
+    if (!s_playing && !s_fmt && s_tex == RenderTexture_None)
         return;
-    s_phase = BvPhase_Idle;
-    releaseSurface();
-    s_frames = -1;
-}
-
-bool switch2BootVideoAvailable(void) {
-    return countFrames() > 0;
-}
-
-int switch2BootVideoFrameCount(void) {
-    return countFrames();
+    closeStream();
 }

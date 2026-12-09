@@ -7,6 +7,7 @@
 #define HBMENU_SWITCH2_SFX_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef enum {
     S2Sfx_Move = 0,     /* Soft tactile tick when moving between apps */
@@ -37,5 +38,16 @@ bool switch2BgmPlayPack(const char *zip_path);
 void switch2BgmStop(void);
 void switch2BgmStartFadeOut(float duration_sec);
 void switch2BgmResetFade(void);
+
+/* Dedicated one-shot PCM stream for boot video clip audio (48 kHz stereo S16).
+ * While active, BGM mixing is suppressed cleanly without modifying BGM state. */
+void switch2ClipAudioStart(int volume_pct);
+void switch2ClipAudioSetVolume(int volume_pct);
+void switch2ClipAudioMarkEof(void);
+void switch2ClipAudioStop(void);
+uint32_t switch2ClipAudioFreeFrames(void);
+uint32_t switch2ClipAudioQueuedFrames(void);
+uint32_t switch2ClipAudioPush(const int16_t *pcm, uint32_t frames);
+bool switch2ClipAudioActive(void);
 
 #endif

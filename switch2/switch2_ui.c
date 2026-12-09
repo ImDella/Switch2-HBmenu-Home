@@ -59,7 +59,8 @@ typedef enum {
     S2Cat_General = 0,
     S2Cat_Appearance = 1,
     S2Cat_Audio = 2,
-    S2Cat_Count = 3,
+    S2Cat_BootVideo = 3,
+    S2Cat_Count = 4,
 } S2SettingsCat;
 
 /* Setting item IDs */
@@ -69,34 +70,35 @@ enum {
     SET_SORT_ORDER,
     SET_SHOW_GROUPS_HOME,
     SET_HIDE_GROUPED,
+    SET_HIDE_FOLDERS,
     SET_SHOW_SUBTITLE,
     SET_BATTERY_PCT,
     SET_CLOCK_FORMAT,
     SET_TRANSITIONS,
-    SET_SHOW_HEADER,
-    SET_HIDE_FOLDERS,
-    SET_BOOT_VIDEO,
-    SET_BOOT_VIDEO_CLIP,
-    SET_BOOT_VIDEO_AUDIO,
-    SET_BOOT_VIDEO_SOURCE,
     SET_RESET_DEFAULTS,
     /* Appearance */
     SET_THEME,
     SET_WALLPAPER,
     SET_WALLPAPER_DIM,
+    SET_SHOW_HEADER,
+    SET_OPENING,
     SET_RING_SPEED,
     SET_ACCENT_PRESET,
     SET_CUSTOM_R,
     SET_CUSTOM_G,
     SET_CUSTOM_B,
-    SET_OPENING,
     /* Audio */
     SET_SOUNDS,
     SET_SFX_PACK,
     SET_SFX_VOL,
     SET_BGM_TRACK,
     SET_BGM_VOL,
+    /* Boot Video */
+    SET_BOOT_VIDEO,
+    SET_BOOT_VIDEO_CLIP,
+    SET_BOOT_VIDEO_AUDIO,
     SET_BOOT_VIDEO_VOL,
+    SET_BOOT_VIDEO_PREVIEW,
 };
 
 enum {
@@ -149,7 +151,7 @@ typedef struct {
     int sfx_volume;         /* 0..100 */
     int bgm_volume;         /* 0..100 */
     char wallpaper[MEDIA_NAME_MAX]; /* "" = None */
-    char boot_video_clip[MEDIA_NAME_MAX]; /* "" = first clip, "__RANDOM__", or a folder */
+    char boot_video_clip[MEDIA_NAME_MAX]; /* "" = first clip, "__RANDOM__", or filename */
     char sfx_pack[MEDIA_NAME_MAX];  /* "" = Built-in */
     char bgm_track[MEDIA_NAME_MAX]; /* "" = Off, "__PACK__" = Pack BGM, "__RANDOM__" = Random, else filename */
 } Switch2Settings;
@@ -171,7 +173,7 @@ static const Switch2Settings kDefaultCfg = {
     .boot_video = Switch2BootVideo_FirstOpening,
     .boot_video_audio = 1,
     .boot_video_vol = 80,
-    .opening = OPENING_STAGED,
+    .opening = OPENING_INSTANT,
     .wallpaper_dim = 30,
     .accent_preset = ACCENT_IRIDESCENT,
     .custom_r = 78,
@@ -201,6 +203,7 @@ static S2SettingsCat s_settings_cat = S2Cat_General;
 static int s_settings_sel = 0;
 static int s_settings_scroll = 0;
 static bool s_reset_armed = false;
+static bool s_opening_changed = false;
 
 /* Scanned media lists on SD */
 static char s_wallpapers[MAX_MEDIA_FILES][MEDIA_NAME_MAX];
@@ -214,9 +217,6 @@ static int s_bgm_track_count = 0;
 static menuEntry_s *s_launching_entry = NULL;
 static float s_launch_t = 0.0f;
 static bool s_launch_blackout = false;
-
-/* True while the boot clip's own audio has taken over the music channel. */
-static bool s_bv_audio_on = false;
 
 static float transSlideOffset(void);
 static void triggerTransition(void);
@@ -458,6 +458,8 @@ static void ensureMediaDirs(void) {
     snprintf(p, sizeof(p), "%s/config/nx-hbmenu/bgm", menuGetRootBasePath());
     mkdir(p, 0777);
     snprintf(p, sizeof(p), "%s/config/nx-hbmenu/sfx", menuGetRootBasePath());
+    mkdir(p, 0777);
+    snprintf(p, sizeof(p), "%s/config/nx-hbmenu/bootvideo", menuGetRootBasePath());
     mkdir(p, 0777);
 }
 
@@ -712,6 +714,11 @@ void switch2UiInit(ThemePreset system_preset) {
         switch2ApplyThemeSetting();
     switch2ApplyWallpaper();
     switch2ApplySfxPack();
+
+    /* Prepare boot video before starting BGM so active clip audio cleanly
+     * suppresses initial BGM playback from sample 0. */
+    switch2BootVideoPrepare(s_cfg.boot_video, s_cfg.boot_video_clip,
+                            s_cfg.boot_video_audio != 0, s_cfg.boot_video_vol);
     switch2ApplyBgm();
 
     s_active_group = -1;
@@ -719,13 +726,11 @@ void switch2UiInit(ThemePreset system_preset) {
     s_view = (s_cfg.default_view == 1 || s_cfg.default_view == 3) ? S2View_Grid : S2View_Carousel;
     s_last_view = s_view;
     s_trans_t = 1.0f;
-    /* Start the launch cascade from the first frame. The boot clip, when it
-     * plays, holds the clock at zero until it ends. */
-    s_intro_t = 0.0f;
-    switch2BootVideoPrepare(s_cfg.boot_video, s_cfg.boot_video_clip);
+    s_intro_t = (s_cfg.opening == OPENING_INSTANT) ? 3.40f : 0.0f;
 }
 
 void switch2UiExit(void) {
+    switch2BootVideoEnd();
     switch2GroupsClearCache();
     switch2WallpaperUnload();
 }
@@ -966,11 +971,13 @@ static void openSettingsView(void) {
         s_scroll_x = 0.0f;
     }
     rescanMediaLists();
+    switch2BootVideoRescan();
     s_prev_view = (s_view == S2View_Grid || s_view == S2View_Groups) ? s_view : S2View_Carousel;
     s_view = S2View_Settings;
     s_settings_sel = 0;
     s_settings_scroll = 0;
     s_reset_armed = false;
+    s_opening_changed = false;
 }
 
 static void triggerPillAction(int idx) {
@@ -2102,21 +2109,18 @@ static int getCategoryItems(S2SettingsCat cat, int *out_ids) {
         out_ids[n++] = SET_SORT_ORDER;
         out_ids[n++] = SET_SHOW_GROUPS_HOME;
         out_ids[n++] = SET_HIDE_GROUPED;
+        out_ids[n++] = SET_HIDE_FOLDERS;
         out_ids[n++] = SET_SHOW_SUBTITLE;
         out_ids[n++] = SET_BATTERY_PCT;
         out_ids[n++] = SET_CLOCK_FORMAT;
         out_ids[n++] = SET_TRANSITIONS;
-        out_ids[n++] = SET_SHOW_HEADER;
-        out_ids[n++] = SET_HIDE_FOLDERS;
-        out_ids[n++] = SET_BOOT_VIDEO;
-        out_ids[n++] = SET_BOOT_VIDEO_CLIP;
-        out_ids[n++] = SET_BOOT_VIDEO_AUDIO;
-        out_ids[n++] = SET_BOOT_VIDEO_SOURCE;
         out_ids[n++] = SET_RESET_DEFAULTS;
     } else if (cat == S2Cat_Appearance) {
         out_ids[n++] = SET_THEME;
         out_ids[n++] = SET_WALLPAPER;
         out_ids[n++] = SET_WALLPAPER_DIM;
+        out_ids[n++] = SET_SHOW_HEADER;
+        out_ids[n++] = SET_OPENING;
         out_ids[n++] = SET_RING_SPEED;
         out_ids[n++] = SET_ACCENT_PRESET;
         if (s_cfg.accent_preset == ACCENT_CUSTOM_RGB) {
@@ -2124,51 +2128,55 @@ static int getCategoryItems(S2SettingsCat cat, int *out_ids) {
             out_ids[n++] = SET_CUSTOM_G;
             out_ids[n++] = SET_CUSTOM_B;
         }
-        out_ids[n++] = SET_OPENING;
     } else if (cat == S2Cat_Audio) {
         out_ids[n++] = SET_SOUNDS;
         out_ids[n++] = SET_SFX_PACK;
         out_ids[n++] = SET_SFX_VOL;
         out_ids[n++] = SET_BGM_TRACK;
         out_ids[n++] = SET_BGM_VOL;
+    } else if (cat == S2Cat_BootVideo) {
+        out_ids[n++] = SET_BOOT_VIDEO;
+        out_ids[n++] = SET_BOOT_VIDEO_CLIP;
+        out_ids[n++] = SET_BOOT_VIDEO_AUDIO;
         out_ids[n++] = SET_BOOT_VIDEO_VOL;
+        out_ids[n++] = SET_BOOT_VIDEO_PREVIEW;
     }
     return n;
 }
 
 static const char *settingLabel(int id) {
     switch (id) {
-    case SET_DEFAULT_VIEW:     return "Default View";
-    case SET_SORT_ORDER:       return "Sort Order";
-    case SET_SHOW_GROUPS_HOME: return "Show Groups on Home";
-    case SET_HIDE_GROUPED:     return "Hide Grouped Apps";
-    case SET_SHOW_SUBTITLE:  return "Show Author & Version";
-    case SET_BATTERY_PCT:    return "Battery Percentage";
-    case SET_CLOCK_FORMAT:   return "Clock Format";
-    case SET_TRANSITIONS:    return "Transitions";
-    case SET_SHOW_HEADER:    return "Header Logo & Title";
-    case SET_HIDE_FOLDERS:   return "Hide Folders";
-    case SET_BOOT_VIDEO:        return "Boot Video";
-    case SET_BOOT_VIDEO_CLIP:   return "Boot Video Clip";
-    case SET_BOOT_VIDEO_AUDIO:  return "Boot Video Audio";
-    case SET_BOOT_VIDEO_SOURCE: return "Rebuild Boot Frames";
-    case SET_RESET_DEFAULTS:    return "Reset to Defaults";
-    case SET_THEME:          return "Theme";
-    case SET_WALLPAPER:      return "Wallpaper";
-    case SET_WALLPAPER_DIM:  return "Wallpaper Dimming";
-    case SET_RING_SPEED:     return "Focus Border Speed";
-    case SET_ACCENT_PRESET:  return "Focus & Accent Color";
-    case SET_CUSTOM_R:       return "Custom Red";
-    case SET_CUSTOM_G:       return "Custom Green";
-    case SET_CUSTOM_B:       return "Custom Blue";
-    case SET_OPENING:        return "Opening Transition";
-    case SET_SOUNDS:         return "UI Sounds";
-    case SET_SFX_PACK:       return "Sound Pack (.zip)";
-    case SET_SFX_VOL:        return "SFX Volume";
-    case SET_BGM_TRACK:      return "Background Music";
-    case SET_BGM_VOL:        return "BGM Volume";
-    case SET_BOOT_VIDEO_VOL: return "Boot Video Volume";
-    default:                 return "";
+    case SET_DEFAULT_VIEW:       return "Default View";
+    case SET_SORT_ORDER:         return "Sort Order";
+    case SET_SHOW_GROUPS_HOME:   return "Show Groups on Home";
+    case SET_HIDE_GROUPED:       return "Hide Grouped Apps";
+    case SET_HIDE_FOLDERS:       return "Hide Folders";
+    case SET_SHOW_SUBTITLE:      return "Show Author & Version";
+    case SET_BATTERY_PCT:        return "Battery Percentage";
+    case SET_CLOCK_FORMAT:       return "Clock Format";
+    case SET_TRANSITIONS:        return "Transitions";
+    case SET_RESET_DEFAULTS:     return "Reset to Defaults";
+    case SET_THEME:              return "Theme";
+    case SET_WALLPAPER:          return "Wallpaper";
+    case SET_WALLPAPER_DIM:      return "Wallpaper Dimming";
+    case SET_SHOW_HEADER:        return "Header Logo & Title";
+    case SET_OPENING:            return "Opening Transition";
+    case SET_RING_SPEED:         return "Focus Border Speed";
+    case SET_ACCENT_PRESET:      return "Focus & Accent Color";
+    case SET_CUSTOM_R:           return "Custom Red";
+    case SET_CUSTOM_G:           return "Custom Green";
+    case SET_CUSTOM_B:           return "Custom Blue";
+    case SET_SOUNDS:             return "UI Sounds";
+    case SET_SFX_PACK:           return "Sound Pack (.zip)";
+    case SET_SFX_VOL:            return "SFX Volume";
+    case SET_BGM_TRACK:          return "Background Music";
+    case SET_BGM_VOL:            return "BGM Volume";
+    case SET_BOOT_VIDEO:         return "Boot Video";
+    case SET_BOOT_VIDEO_CLIP:    return "Boot Video Clip";
+    case SET_BOOT_VIDEO_AUDIO:   return "Clip Audio";
+    case SET_BOOT_VIDEO_VOL:     return "Clip Volume";
+    case SET_BOOT_VIDEO_PREVIEW: return "Preview Clip";
+    default:                     return "";
     }
 }
 
@@ -2210,36 +2218,24 @@ static void formatSettingValue(int id, char *buf, size_t sz) {
         snprintf(buf, sz, "%s", s_cfg.hide_folders ? "Hidden" : "Show");
         break;
     case SET_BOOT_VIDEO:
-        if (!switch2BootVideoAvailable())
-            snprintf(buf, sz, "No frames");
-        else
-            snprintf(buf, sz, "%s (%d frames)",
-                     s_cfg.boot_video == Switch2BootVideo_Always ? "Always" :
-                     (s_cfg.boot_video == Switch2BootVideo_Never ? "Never"
-                                                                 : "First Opening"),
-                     switch2BootVideoFrameCount());
+        snprintf(buf, sz, "%s",
+                 s_cfg.boot_video == Switch2BootVideo_Always ? "Always" :
+                 (s_cfg.boot_video == Switch2BootVideo_Never ? "Never" : "First Opening"));
         break;
-    case SET_BOOT_VIDEO_CLIP: {
-        const char *label = switch2BootVideoActiveClipLabel();
-        if (strcmp(s_cfg.boot_video_clip, SWITCH2_BOOTVIDEO_RANDOM) == 0)
-            snprintf(buf, sz, "Random (%s)", label[0] ? label : "none yet");
-        else if (label[0])
-            snprintf(buf, sz, "%s", label);
-        else
+    case SET_BOOT_VIDEO_CLIP:
+        if (switch2BootVideoClipCount() == 0)
             snprintf(buf, sz, "None found");
+        else if (strcmp(s_cfg.boot_video_clip, SWITCH2_BOOTVIDEO_RANDOM) == 0)
+            snprintf(buf, sz, "Random");
+        else
+            snprintf(buf, sz, "%s", switch2BootVideoActiveClipName());
         break;
-    }
     case SET_BOOT_VIDEO_AUDIO:
-        if (!switch2BootVideoAudioPath()[0])
-            snprintf(buf, sz, "No audio in this clip");
-        else
-            snprintf(buf, sz, "%s", s_cfg.boot_video_audio ? "On" : "Off");
+        snprintf(buf, sz, "%s", s_cfg.boot_video_audio ? "On" : "Off");
         break;
-    case SET_BOOT_VIDEO_SOURCE:
-        if (switch2BootVideoSourceName()[0])
-            snprintf(buf, sz, "%s", switch2BootVideoSourceName());
-        else
-            snprintf(buf, sz, "Drop a video in bootvideo/");
+    case SET_BOOT_VIDEO_PREVIEW:
+        snprintf(buf, sz, "%s",
+                 switch2BootVideoClipCount() > 0 ? "Press A to play" : "Drop a video in bootvideo/");
         break;
     case SET_RESET_DEFAULTS:
         snprintf(buf, sz, "%s", s_reset_armed ? "Press A again to confirm" : "Reset");
@@ -2349,12 +2345,13 @@ static void cycleBgmSelection(int delta) {
     s_cfg.bgm_track[MEDIA_NAME_MAX - 1] = '\0';
 }
 
-/* Steps through the clips on the card and then Random, and switches to the
- * one landed on so the choice can be seen straight away. */
+/* Cycles through discovered video clips and Random without starting playback. */
 static void cycleBootVideoClip(int delta) {
     const int clips = switch2BootVideoClipCount();
-    const int total = clips + 1;   /* the last entry is Random */
+    if (clips <= 0)
+        return;
 
+    const int total = clips + 1; /* last entry is Random */
     int cur = 0;
     if (s_cfg.boot_video_clip[0]) {
         if (strcmp(s_cfg.boot_video_clip, SWITCH2_BOOTVIDEO_RANDOM) == 0) {
@@ -2428,18 +2425,20 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
         break;
     case SET_BOOT_VIDEO:
         s_cfg.boot_video = (s_cfg.boot_video + delta + 3) % 3;
+        switch2BootVideoSetMode(s_cfg.boot_video);
         break;
     case SET_BOOT_VIDEO_CLIP:
         cycleBootVideoClip(delta);
         break;
     case SET_BOOT_VIDEO_AUDIO:
         s_cfg.boot_video_audio = s_cfg.boot_video_audio ? 0 : 1;
+        switch2BootVideoSetAudio(s_cfg.boot_video_audio != 0, s_cfg.boot_video_vol);
         break;
-    case SET_BOOT_VIDEO_SOURCE:
-        /* Turns the video on the card into frames again, for when it has been
-         * replaced or the frames were deleted. */
-        switch2BootVideoRequestRebuild();
-        break;
+    case SET_BOOT_VIDEO_PREVIEW:
+        if (!is_a_press) return;
+        if (!switch2BootVideoPreview(s_cfg.boot_video_clip))
+            switch2SfxPlay(S2Sfx_Back);
+        return;
     case SET_RESET_DEFAULTS:
         if (!is_a_press) return;
         if (!s_reset_armed) {
@@ -2448,6 +2447,7 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
             return;
         }
         s_reset_armed = false;
+        s_opening_changed = false;
         s_cfg = kDefaultCfg;
         s_prev_view = S2View_Carousel;
         s_favorites_only = false;
@@ -2459,6 +2459,9 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
         switch2ApplyWallpaper();
         switch2ApplySfxPack();
         switch2ApplyBgm();
+        switch2BootVideoSetMode(s_cfg.boot_video);
+        switch2BootVideoSetAudio(s_cfg.boot_video_audio != 0, s_cfg.boot_video_vol);
+        switch2BootVideoSelectClip(s_cfg.boot_video_clip);
         switch2SettingsSave();
         switch2SfxPlay(S2Sfx_Confirm);
         return;
@@ -2498,6 +2501,7 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
         break;
     case SET_OPENING:
         s_cfg.opening = (s_cfg.opening + delta + OPENING_COUNT) % OPENING_COUNT;
+        s_opening_changed = true;
         break;
     case SET_SOUNDS:
         s_cfg.ui_sounds = s_cfg.ui_sounds ? 0 : 1;
@@ -2527,10 +2531,7 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
         s_cfg.boot_video_vol += delta * 10;
         if (s_cfg.boot_video_vol < 0) s_cfg.boot_video_vol = 0;
         if (s_cfg.boot_video_vol > 100) s_cfg.boot_video_vol = 100;
-        /* The music channel is shared, so only touch it while the clip has
-         * it. */
-        if (s_bv_audio_on)
-            switch2BgmSetVolume(s_cfg.boot_video_vol);
+        switch2BootVideoSetAudio(s_cfg.boot_video_audio != 0, s_cfg.boot_video_vol);
         break;
     }
 
@@ -2540,9 +2541,9 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
 
 #define SETTINGS_SIDEBAR_X  56.0f
 #define SETTINGS_SIDEBAR_W  260.0f
-#define SETTINGS_CAT_Y0     122.0f
-#define SETTINGS_CAT_H      56.0f
-#define SETTINGS_CAT_GAP    8.0f
+#define SETTINGS_CAT_Y0     118.0f
+#define SETTINGS_CAT_H      50.0f
+#define SETTINGS_CAT_GAP    6.0f
 
 #define SETTINGS_LIST_X     388.0f
 #define SETTINGS_LIST_Y     116.0f
@@ -2789,23 +2790,23 @@ static void drawSettingsView(void) {
     renderRectF(344.0f, 114.0f, 1.0f, 514.0f, sep_col);
 
     /* Left Sidebar Categories */
-    static const char *kCatNames[S2Cat_Count] = { "General", "Appearance", "Audio" };
+    static const char *kCatNames[S2Cat_Count] = { "General", "Appearance", "Audio", "Boot Video" };
     for (int c = 0; c < S2Cat_Count; c++) {
         float cy = SETTINGS_CAT_Y0 + (float)c * (SETTINGS_CAT_H + SETTINGS_CAT_GAP);
         bool active = (c == (int)s_settings_cat);
         if (active) {
             uint32_t cat_bg = dark ? makeRGBA(44, 46, 54, 245) : makeRGBA(246, 248, 252, 250);
             renderRoundedRectF(SETTINGS_SIDEBAR_X, cy, SETTINGS_SIDEBAR_W, SETTINGS_CAT_H, 10.0f, cat_bg);
-            renderRoundedRectF(SETTINGS_SIDEBAR_X + 10.0f, cy + 12.0f, 4.5f, 32.0f, 2.25f, accent.abgr | 0xff000000u);
+            renderRoundedRectF(SETTINGS_SIDEBAR_X + 10.0f, cy + 11.0f, 4.5f, 28.0f, 2.25f, accent.abgr | 0xff000000u);
         }
         DrawText(interuimedium20, (uint32_t)(SETTINGS_SIDEBAR_X + 30.0f),
                  (uint32_t)(cy + SETTINGS_CAT_H * 0.5f + fontBaselineOffset(interuimedium20)),
                  active ? accent : makeColorMuted(txt, dark ? 200 : 190), kCatNames[c]);
     }
 
-    /* Live Preview Card in lower-left sidebar (when in Appearance) */
+    /* Live Preview Card & Category Info in lower-left sidebar */
     if (s_settings_cat == S2Cat_Appearance) {
-        float px = 64.0f, py = 336.0f, pw = 244.0f, ph = 138.0f;
+        float px = 64.0f, py = 354.0f, pw = 244.0f, ph = 132.0f;
         renderSoftShadowF(px, py + 4.0f, pw, ph, 12.0f, 10.0f, dark ? 95 : 40);
         renderRoundedRectF(px, py, pw, ph, 12.0f, themeCurrent.backgroundColor.abgr | 0xff000000u);
         if (switch2WallpaperIsLoaded()) {
@@ -2818,25 +2819,32 @@ static void drawSettingsView(void) {
         uint32_t rc1 = 0, rc2 = 0;
         getFocusRingColors(&rc1, &rc2);
         renderSwitch2FocusRingF(tx - 4.0f, ty - 4.0f, 64.0f, 64.0f, 11.0f, 3.0f, ringTimer(), rc1, rc2);
-        DrawText(interuiregular14, (uint32_t)px, (uint32_t)(py + ph + 24.0f), muted, "Live Preview");
+        DrawText(interuiregular14, (uint32_t)px, (uint32_t)(py + ph + 22.0f), muted, "Live Preview");
     } else if (s_settings_cat == S2Cat_Audio) {
         char info1[64], info2[64];
         snprintf(info1, sizeof(info1), "Sound Packs: %d .zip", s_sfx_pack_count);
         snprintf(info2, sizeof(info2), "BGM Tracks: %d", s_bgm_track_count);
-        DrawText(interuiregular14, 68, 360, muted, info1);
-        DrawText(interuiregular14, 68, 384, muted, info2);
-        DrawText(interuiregular14, 68, 418, muted, "Put files in:");
-        DrawText(interuiregular14, 68, 440, muted, "config/nx-hbmenu/sfx/");
-        DrawText(interuiregular14, 68, 462, muted, "config/nx-hbmenu/bgm/");
+        DrawText(interuiregular14, 68, 368, muted, info1);
+        DrawText(interuiregular14, 68, 392, muted, info2);
+        DrawText(interuiregular14, 68, 426, muted, "Put files in:");
+        DrawText(interuiregular14, 68, 448, muted, "config/nx-hbmenu/sfx/");
+        DrawText(interuiregular14, 68, 470, muted, "config/nx-hbmenu/bgm/");
+    } else if (s_settings_cat == S2Cat_BootVideo) {
+        char info1[64];
+        snprintf(info1, sizeof(info1), "Videos: %d", switch2BootVideoClipCount());
+        DrawText(interuiregular14, 68, 368, muted, info1);
+        DrawText(interuiregular14, 68, 402, muted, "Put videos in:");
+        DrawText(interuiregular14, 68, 424, muted, "config/nx-hbmenu/bootvideo/");
+        DrawText(interuiregular14, 68, 456, muted, "MP4 / MKV / MOV / WEBM");
     }
 
-    DrawText(interuiregular14, 68, 550, muted, "Switch 2 HOME UI v2.1.1");
+    DrawText(interuiregular14, 68, 550, muted, "Switch 2 HOME UI v2.2.0");
     DrawText(interuiregular14, 68, 572, muted, "by ImDella");
     DrawText(interuiregular14, 68, 594, muted, "Base: ouncebrew / switchbrew");
     DrawText(interuiregular14, 68, 616, muted, "Saved automatically to SD");
 
     /* Right Settings List */
-    int items[16];
+    int items[32];
     int count = getCategoryItems(s_settings_cat, items);
     if (s_settings_sel >= count) s_settings_sel = count > 0 ? count - 1 : 0;
     if (s_settings_sel < s_settings_scroll) s_settings_scroll = s_settings_sel;
@@ -2871,7 +2879,7 @@ static void drawSettingsView(void) {
         char rawVal[160];
         formatSettingValue(id, rawVal, sizeof(rawVal));
         char valBuf[192];
-        if (focused && id != SET_RESET_DEFAULTS)
+        if (focused && id != SET_RESET_DEFAULTS && id != SET_BOOT_VIDEO_PREVIEW)
             snprintf(valBuf, sizeof(valBuf), "\u25C2  %s  \u25B8", rawVal);
         else
             snprintf(valBuf, sizeof(valBuf), "%s", rawVal);
@@ -3003,84 +3011,10 @@ static void drawTransitionVeil(void) {
     }
 }
 
-/* Shown while a video file on the card is being turned into frames. */
-static void drawBootVideoProgress(void) {
-    const bool dark = isDarkTheme();
-    const color_t txt = themeCurrent.textColor;
-    const color_t muted = makeColorMuted(txt, dark ? 170 : 160);
-    const color_t accent = getAccentColor(dark);
-    const float cx = SCREEN_W * 0.5f;
-
-    renderRectF(0.0f, 0.0f, SCREEN_W, SCREEN_H, themeCurrent.backgroundColor.abgr | 0xff000000u);
-
-    const char *title = "Preparing Boot Video";
-    uint32_t tw = 0, th = 0;
-    GetTextDimensions(interuimedium30, title, &tw, &th);
-    DrawText(interuimedium30, (uint32_t)(cx - (float)tw * 0.5f), 292, txt, title);
-
-    const char *src = switch2BootVideoSourceName();
-    if (src && src[0]) {
-        DrawTextTruncate(interuiregular18, (uint32_t)(cx - 280.0f), 336,
-                         muted, src, 560, "...");
-    }
-
-    const float bw = 520.0f, bh = 10.0f;
-    const float bx = cx - bw * 0.5f, by = 382.0f;
-    renderRoundedRectF(bx, by, bw, bh, bh * 0.5f,
-                       dark ? makeRGBA(58, 60, 70, 255) : makeRGBA(214, 218, 226, 255));
-    const float p = switch2BootVideoProgress();
-    if (p > 0.0f) {
-        float fw = bw * p;
-        if (fw < bh) fw = bh;
-        renderRoundedRectF(bx, by, fw, bh, bh * 0.5f, accent.abgr | 0xff000000u);
-    }
-
-    char countBuf[64];
-    snprintf(countBuf, sizeof(countBuf), "%d%%   %d / %d frames",
-             (int)(p * 100.0f + 0.5f),
-             switch2BootVideoProgressDone(), switch2BootVideoProgressTotal());
-    uint32_t nw = 0, nh = 0;
-    GetTextDimensions(interuiregular14, countBuf, &nw, &nh);
-    DrawText(interuiregular14, (uint32_t)(cx - (float)nw * 0.5f),
-             (uint32_t)(by + 32.0f), muted, countBuf);
-
-    const char *hint = "This only happens once.   B  Skip";
-    uint32_t hw = 0, hh = 0;
-    GetTextDimensions(interuiregular14, hint, &hw, &hh);
-    DrawText(interuiregular14, (uint32_t)(cx - (float)hw * 0.5f), 470, muted, hint);
-}
-
-/* The clip's own audio, when it has any, takes over the music channel for as
- * long as the clip runs, and the configured background music comes back when
- * it ends or is skipped. */
-static void syncBootVideoAudio(void) {
-    const char *audio = switch2BootVideoAudioPath();
-    const bool want = (s_cfg.boot_video_audio != 0) &&
-                      switch2BootVideoActive() && audio[0];
-    if (want == s_bv_audio_on)
-        return;
-
-    if (want) {
-        switch2BgmSetVolume(s_cfg.boot_video_vol);
-        switch2BgmPlayFile(audio);
-        s_bv_audio_on = true;
-    } else {
-        s_bv_audio_on = false;
-        switch2BgmStop();
-        switch2ApplyBgm();
-    }
-}
-
 void switch2MenuDraw(void) {
     menu_s *menu = menuGetCurrent();
 
-    /* Building the frames from a video file takes over the screen first. */
-    if (switch2BootVideoBusy()) {
-        drawBootVideoProgress();
-        return;
-    }
-
-    /* The boot clip owns the screen until it has run out. */
+    /* The boot clip owns the screen until it ends or is skipped. */
     if (switch2BootVideoActive()) {
         switch2BootVideoFrame();
         return;
@@ -3138,25 +3072,14 @@ void switch2MenuDraw(void) {
 bool switch2MenuUpdate(u64 down) {
     menu_s *menu = menuGetCurrent();
 
-    syncBootVideoAudio();
-
-    /* While the frames are being built the menu stays out of the way; B is
-     * the only thing it listens for. */
-    if (switch2BootVideoBusy()) {
-        if (down & HidNpadButton_B)
-            switch2BootVideoCancelExtraction();
-        switch2BootVideoStep();
-        return false;
-    }
-
-    rebuildVisibleList(menu);
-
-    /* The boot clip swallows input, except for a skip. */
+    /* The boot clip swallows input, except for skipping. */
     if (switch2BootVideoActive()) {
         if (down & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus))
             switch2BootVideoEnd();
         return false;
     }
+
+    rebuildVisibleList(menu);
 
     /* Lock input during 200ms launch animation */
     if (s_launching_entry)
@@ -3176,9 +3099,11 @@ bool switch2MenuUpdate(u64 down) {
             switch2SfxPlay(S2Sfx_Back);
             s_view = s_prev_view;
             s_focus = S2Focus_Pill;
-            /* Replay the opening, so a change to it can be seen without
-             * having to relaunch the menu. */
-            s_intro_t = 0.0f;
+            /* Replay the opening only if the user changed Opening Transition. */
+            if (s_opening_changed) {
+                s_intro_t = (s_cfg.opening == OPENING_INSTANT) ? INTRO_TOTAL : 0.0f;
+                s_opening_changed = false;
+            }
             return false;
         }
         if (down & HidNpadButton_L) {
@@ -3198,7 +3123,7 @@ bool switch2MenuUpdate(u64 down) {
             return false;
         }
 
-        int items[16];
+        int items[32];
         int count = getCategoryItems(s_settings_cat, items);
         if (s_settings_sel >= count) s_settings_sel = count > 0 ? count - 1 : 0;
 
@@ -3602,10 +3527,11 @@ void switch2HandleTouch(menu_s *menu) {
     if (s_launching_entry)
         return;
 
-    /* The progress screen is not interactive: only B skips it, and that is
-     * read from the pad. */
-    if (switch2BootVideoBusy())
+    /* Block touch interactions while the boot video clip owns the screen. */
+    if (switch2BootVideoActive()) {
+        s_touch_active = false;
         return;
+    }
 
     HidTouchScreenState touch = {0};
     hidGetTouchScreenStates(&touch, 1);
@@ -3717,7 +3643,7 @@ void switch2HandleTouch(menu_s *menu) {
             }
 
             /* Right settings rows */
-            int items[16];
+            int items[32];
             int count = getCategoryItems(s_settings_cat, items);
             if (x1 >= (int)SETTINGS_LIST_X && x1 <= (int)(SETTINGS_LIST_X + SETTINGS_LIST_W)) {
                 int vis = count - s_settings_scroll;
@@ -3744,6 +3670,10 @@ void switch2HandleTouch(menu_s *menu) {
                 switch2SfxPlay(S2Sfx_Back);
                 s_view = s_prev_view;
                 s_focus = S2Focus_Pill;
+                if (s_opening_changed) {
+                    s_intro_t = (s_cfg.opening == OPENING_INSTANT) ? INTRO_TOTAL : 0.0f;
+                    s_opening_changed = false;
+                }
             }
             return;
         }

@@ -34,6 +34,7 @@
 #define MAX_SFX_VOICES   4
 #define MAX_PACK_SFX_SEC 3
 #define MAX_ZIP_BGM_MEM  (16 * 1024 * 1024)
+#define CLIP_RING_FRAMES (MIX_SAMPLE_RATE * 2)
 
 #ifdef __SWITCH__
 
@@ -430,6 +431,15 @@ static double s_bgm_src_pos = 0.0;
 static int16_t s_bgm_last_l = 0;
 static int16_t s_bgm_last_r = 0;
 
+/* Dedicated one-shot PCM stream for boot video clip audio */
+static int16_t *s_clip_ring = NULL;
+static uint32_t s_clip_read = 0;
+static uint32_t s_clip_write = 0;
+static uint32_t s_clip_queued = 0;
+static float s_clip_gain = 0.8f;
+static bool s_clip_active = false;
+static bool s_clip_eof = false;
+
 /* ---------- Built-in Procedural Switch 2 Tactile SFX ---------- */
 
 static void synthMicroTick(int16_t *out, uint32_t frames, float f0, float f1,
@@ -669,7 +679,35 @@ static void bgmMixIntoLocked(int32_t *mix, uint32_t out_frames) {
     }
 }
 
-/* ---------- Mixer Thread ---------- */
+/* ---------- Clip Audio Ring Stream & Mixer Thread ---------- */
+
+static void clipMixIntoLocked(int32_t *mix, uint32_t out_frames) {
+    if (!s_clip_ring || s_clip_queued == 0 || out_frames == 0)
+        return;
+
+    uint32_t n = (out_frames < s_clip_queued) ? out_frames : s_clip_queued;
+    uint32_t first = CLIP_RING_FRAMES - s_clip_read;
+    if (first > n)
+        first = n;
+    uint32_t second = n - first;
+
+    if (s_clip_gain > 0.001f) {
+        const int16_t *p1 = s_clip_ring + s_clip_read * 2;
+        for (uint32_t i = 0; i < first; i++) {
+            mix[i * 2 + 0] += (int32_t)((float)p1[i * 2 + 0] * s_clip_gain);
+            mix[i * 2 + 1] += (int32_t)((float)p1[i * 2 + 1] * s_clip_gain);
+        }
+        const int16_t *p2 = s_clip_ring;
+        for (uint32_t i = 0; i < second; i++) {
+            uint32_t di = first + i;
+            mix[di * 2 + 0] += (int32_t)((float)p2[i * 2 + 0] * s_clip_gain);
+            mix[di * 2 + 1] += (int32_t)((float)p2[i * 2 + 1] * s_clip_gain);
+        }
+    }
+
+    s_clip_read = (s_clip_read + n) % CLIP_RING_FRAMES;
+    s_clip_queued -= n;
+}
 
 static void fillAudioBuffer(int16_t *out, uint32_t frames) {
     int32_t mix[MIX_BUF_FRAMES * 2];
@@ -677,8 +715,11 @@ static void fillAudioBuffer(int16_t *out, uint32_t frames) {
 
     mutexLock(&s_audio_lock);
 
-    /* Mix BGM */
-    bgmMixIntoLocked(mix, frames);
+    /* Suppress BGM cleanly while a boot video clip owns playback */
+    if (s_clip_active)
+        clipMixIntoLocked(mix, frames);
+    else
+        bgmMixIntoLocked(mix, frames);
 
     /* Mix active SFX voices */
     if (s_sfx_enabled && s_sfx_gain > 0.001f) {
@@ -821,6 +862,11 @@ void switch2SfxExit(void) {
 
     mutexLock(&s_audio_lock);
     bgmCloseLocked();
+    s_clip_active = false;
+    s_clip_eof = false;
+    s_clip_read = s_clip_write = s_clip_queued = 0;
+    free(s_clip_ring);
+    s_clip_ring = NULL;
     for (int i = 0; i < MAX_SFX_VOICES; i++)
         s_voices[i].active = false;
     for (int i = 0; i < S2Sfx_Count; i++) {
@@ -1178,6 +1224,120 @@ bool switch2BgmPlayPack(const char *zip_path) {
     return ok;
 }
 
+/* ---------- Clip Audio Ring Public API ---------- */
+
+void switch2ClipAudioStart(int volume_pct) {
+    if (!s_audio_ready)
+        return;
+    if (volume_pct < 0) volume_pct = 0;
+    if (volume_pct > 100) volume_pct = 100;
+
+    mutexLock(&s_audio_lock);
+    if (!s_clip_ring)
+        s_clip_ring = malloc((size_t)CLIP_RING_FRAMES * MIX_CHANNELS * sizeof(int16_t));
+    s_clip_read = 0;
+    s_clip_write = 0;
+    s_clip_queued = 0;
+    s_clip_eof = false;
+    s_clip_gain = (float)volume_pct / 100.0f;
+    s_clip_active = (s_clip_ring != NULL);
+    mutexUnlock(&s_audio_lock);
+}
+
+void switch2ClipAudioSetVolume(int volume_pct) {
+    if (volume_pct < 0) volume_pct = 0;
+    if (volume_pct > 100) volume_pct = 100;
+    if (!s_audio_ready)
+        return;
+
+    mutexLock(&s_audio_lock);
+    s_clip_gain = (float)volume_pct / 100.0f;
+    mutexUnlock(&s_audio_lock);
+}
+
+void switch2ClipAudioMarkEof(void) {
+    if (!s_audio_ready)
+        return;
+
+    mutexLock(&s_audio_lock);
+    s_clip_eof = true;
+    mutexUnlock(&s_audio_lock);
+}
+
+void switch2ClipAudioStop(void) {
+    if (!s_audio_ready)
+        return;
+
+    mutexLock(&s_audio_lock);
+    s_clip_active = false;
+    s_clip_eof = false;
+    s_clip_read = 0;
+    s_clip_write = 0;
+    s_clip_queued = 0;
+    free(s_clip_ring);
+    s_clip_ring = NULL;
+    mutexUnlock(&s_audio_lock);
+}
+
+uint32_t switch2ClipAudioFreeFrames(void) {
+    if (!s_audio_ready)
+        return 0;
+
+    mutexLock(&s_audio_lock);
+    uint32_t free_f = (s_clip_active && s_clip_ring && s_clip_queued < CLIP_RING_FRAMES)
+        ? (CLIP_RING_FRAMES - s_clip_queued)
+        : 0;
+    mutexUnlock(&s_audio_lock);
+    return free_f;
+}
+
+uint32_t switch2ClipAudioQueuedFrames(void) {
+    if (!s_audio_ready)
+        return 0;
+
+    mutexLock(&s_audio_lock);
+    uint32_t q = (s_clip_active && s_clip_ring) ? s_clip_queued : 0;
+    mutexUnlock(&s_audio_lock);
+    return q;
+}
+
+uint32_t switch2ClipAudioPush(const int16_t *pcm, uint32_t frames) {
+    if (!s_audio_ready || !pcm || frames == 0)
+        return 0;
+
+    mutexLock(&s_audio_lock);
+    if (!s_clip_active || !s_clip_ring || s_clip_queued >= CLIP_RING_FRAMES) {
+        mutexUnlock(&s_audio_lock);
+        return 0;
+    }
+
+    uint32_t avail = CLIP_RING_FRAMES - s_clip_queued;
+    uint32_t n = (frames < avail) ? frames : avail;
+    uint32_t first = CLIP_RING_FRAMES - s_clip_write;
+    if (first > n)
+        first = n;
+    uint32_t second = n - first;
+
+    memcpy(s_clip_ring + s_clip_write * 2, pcm, (size_t)first * 2 * sizeof(int16_t));
+    if (second > 0)
+        memcpy(s_clip_ring, pcm + first * 2, (size_t)second * 2 * sizeof(int16_t));
+
+    s_clip_write = (s_clip_write + n) % CLIP_RING_FRAMES;
+    s_clip_queued += n;
+    mutexUnlock(&s_audio_lock);
+    return n;
+}
+
+bool switch2ClipAudioActive(void) {
+    if (!s_audio_ready)
+        return false;
+
+    mutexLock(&s_audio_lock);
+    bool r = s_clip_active;
+    mutexUnlock(&s_audio_lock);
+    return r;
+}
+
 #else
 void switch2SfxInit(void) {}
 void switch2SfxExit(void) {}
@@ -1192,4 +1352,12 @@ bool switch2BgmPlayPack(const char *zip_path) { (void)zip_path; return false; }
 void switch2BgmStop(void) {}
 void switch2BgmStartFadeOut(float duration_sec) { (void)duration_sec; }
 void switch2BgmResetFade(void) {}
+void switch2ClipAudioStart(int volume_pct) { (void)volume_pct; }
+void switch2ClipAudioSetVolume(int volume_pct) { (void)volume_pct; }
+void switch2ClipAudioMarkEof(void) {}
+void switch2ClipAudioStop(void) {}
+uint32_t switch2ClipAudioFreeFrames(void) { return 0; }
+uint32_t switch2ClipAudioQueuedFrames(void) { return 0; }
+uint32_t switch2ClipAudioPush(const int16_t *pcm, uint32_t frames) { (void)pcm; (void)frames; return 0; }
+bool switch2ClipAudioActive(void) { return false; }
 #endif
