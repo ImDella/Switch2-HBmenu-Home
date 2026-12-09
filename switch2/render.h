@@ -24,6 +24,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "render_backend.h"
+
 enum RenderImageFormat {
     RenderImageFormat_Rgb24,          /* upstream IMAGE_MODE_RGB24 */
     RenderImageFormat_Rgba32,         /* upstream IMAGE_MODE_RGBA32 */
@@ -62,6 +64,11 @@ static inline void renderPixels(uint32_t x, uint32_t y, uint32_t width, uint32_t
  * the glyph atlas: glyphs are rendered at the new size. */
 void renderSetScale(uint32_t num, uint32_t den);
 
+/* Multiplies the alpha of every colour the primitives receive, so a caller can
+ * fade a group of draws (the staggered HOME intro) without threading a factor
+ * through each call. 1.0f is neutral; renderFrameBegin resets it. */
+void renderSetAlphaScale(float scale);
+
 /* Fills the logical rectangle [x0, x1) x [y0, y1), blending by alpha. */
 void renderRect(int x0, int y0, int x1, int y1, uint32_t color);
 
@@ -85,6 +92,10 @@ void renderImageScaled(const void *pixels, int image_width, int image_height,
 void renderImageScaledF(const void *pixels, int image_width, int image_height,
                         float x, float y, float width, float height,
                         enum RenderImageFormat format, uint32_t tint);
+
+/* Draws a texture the caller owns and refills itself (the boot video's frame
+ * surface), scaled to the logical rect. Honours renderSetAlphaScale. */
+void renderTextureF(RenderTexture texture, float x, float y, float w, float h);
 
 /* Switch 2 HOME UI GPU primitives (logical coordinates, scaled natively). */
 void renderRectF(float x, float y, float w, float h, uint32_t color);

@@ -43,7 +43,11 @@ ICON		?=	switch2/icon.jpg
 #---------------------------------------------------------------------------------
 ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
 
-PKGS	:=	libconfig libturbojpeg libpng freetype2 physfs vorbisfile vorbis ogg minizip zlib
+# libavformat/libavcodec/libswscale turn a dropped-in video file into the
+# boot clip's frame sequence on the console, so a boot video needs no PC-side
+# conversion. The other libav* entries are their dependencies.
+PKGS	:=	libconfig libturbojpeg libpng freetype2 physfs vorbisfile vorbis ogg minizip zlib \
+		libavformat libavcodec libswscale libswresample libavutil
 
 CFLAGS	:=	-g -Wall -O2 -ffunction-sections -fdata-sections \
 			$(ARCH) $(DEFINES) `$(PREFIX)pkg-config --cflags $(PKGS)`
