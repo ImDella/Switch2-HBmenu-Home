@@ -129,6 +129,25 @@ static struct {
     .last_circ_shift = -1,
 };
 
+/* Multiplies the alpha of every colour the primitives below receive, so the
+ * UI can fade a whole tile (intro cascade, per-view fades) by wrapping its
+ * draw calls instead of threading a factor through each of them. */
+static float alpha_scale = 1.0f;
+
+void renderSetAlphaScale(float scale) {
+    if (scale < 0.0f) scale = 0.0f;
+    if (scale > 1.0f) scale = 1.0f;
+    alpha_scale = scale;
+}
+
+/* Applies the current scale to a colour's alpha byte. */
+static inline uint32_t scaleAlpha(uint32_t color) {
+    if (alpha_scale >= 1.0f)
+        return color;
+    const uint32_t a = (uint32_t)((float)((color >> 24) & 0xffu) * alpha_scale + 0.5f);
+    return (color & 0x00ffffffu) | (a << 24);
+}
+
 /* --- Quads ---------------------------------------------------------------- */
 
 static struct RenderQuad *pushQuad(void) {
@@ -275,6 +294,7 @@ void renderPixelsSlow(uint32_t x, uint32_t y, uint32_t width, uint32_t color) {
 
 void renderRect(int x0, int y0, int x1, int y1, uint32_t color) {
     closeOpenRun();
+    color = scaleAlpha(color);
     if (x0 >= x1 || y0 >= y1 || (color >> 24) == 0)
         return;
     pushSolidQuad(x0 * render.scale, y0 * render.scale, x1 * render.scale, y1 * render.scale, color);
@@ -479,7 +499,8 @@ static bool imageTexture(const void *pixels, int width, int height,
 void renderImage(const void *pixels, int x, int y, int width, int height,
                  enum RenderImageFormat format, uint32_t tint) {
     closeOpenRun();
-    if (!pixels || width <= 0 || height <= 0)
+    tint = scaleAlpha(tint);
+    if (!pixels || width <= 0 || height <= 0 || (tint >> 24) == 0)
         return;
     struct CachedImage image;
     if (!imageTexture(pixels, width, height, format, &image))
@@ -507,7 +528,9 @@ void renderImageScaled(const void *pixels, int image_width, int image_height,
         return;
     }
     closeOpenRun();
-    if (!pixels || image_width <= 0 || image_height <= 0 || width <= 0 || height <= 0)
+    tint = scaleAlpha(tint);
+    if (!pixels || image_width <= 0 || image_height <= 0 || width <= 0 || height <= 0 ||
+        (tint >> 24) == 0)
         return;
     struct CachedImage image;
     if (!imageTexture(pixels, image_width, image_height, format, &image))
@@ -521,7 +544,9 @@ void renderImageScaledF(const void *pixels, int image_width, int image_height,
                         float x, float y, float width, float height,
                         enum RenderImageFormat format, uint32_t tint) {
     closeOpenRun();
-    if (!pixels || image_width <= 0 || image_height <= 0 || width <= 0.0f || height <= 0.0f)
+    tint = scaleAlpha(tint);
+    if (!pixels || image_width <= 0 || image_height <= 0 || width <= 0.0f || height <= 0.0f ||
+        (tint >> 24) == 0)
         return;
     struct CachedImage image;
     if (!imageTexture(pixels, image_width, image_height, format, &image))
@@ -533,8 +558,18 @@ void renderImageScaledF(const void *pixels, int image_width, int image_height,
 
 /* --- Switch 2 HOME UI Primitives ----------------------------------------- */
 
+void renderTextureF(RenderTexture texture, float x, float y, float w, float h) {
+    closeOpenRun();
+    if (texture == RenderTexture_None || w <= 0.0f || h <= 0.0f)
+        return;
+    pushTexturedQuad(x * render.scale, y * render.scale,
+                     (x + w) * render.scale, (y + h) * render.scale,
+                     0.0f, 0.0f, 1.0f, 1.0f, scaleAlpha(0xffffffffu), texture);
+}
+
 void renderRectF(float x, float y, float w, float h, uint32_t color) {
     closeOpenRun();
+    color = scaleAlpha(color);
     if (w <= 0.0f || h <= 0.0f || (color >> 24) == 0)
         return;
     pushSolidQuad(x * render.scale, y * render.scale,
@@ -543,6 +578,7 @@ void renderRectF(float x, float y, float w, float h, uint32_t color) {
 
 void renderCircleF(float cx, float cy, float radius, uint32_t color) {
     closeOpenRun();
+    color = scaleAlpha(color);
     if (render.circle_texture == RenderTexture_None || radius <= 0.0f || (color >> 24) == 0)
         return;
     const float s = render.scale;
@@ -553,6 +589,7 @@ void renderCircleF(float cx, float cy, float radius, uint32_t color) {
 
 void renderStarF(float cx, float cy, float radius, uint32_t color) {
     closeOpenRun();
+    color = scaleAlpha(color);
     if (render.star_texture == RenderTexture_None || radius <= 0.0f || (color >> 24) == 0)
         return;
     const float s = render.scale;
@@ -563,6 +600,7 @@ void renderStarF(float cx, float cy, float radius, uint32_t color) {
 
 void renderNetloaderIconF(float cx, float cy, float radius, uint32_t color) {
     closeOpenRun();
+    color = scaleAlpha(color);
     if (render.netloader_texture == RenderTexture_None || radius <= 0.0f || (color >> 24) == 0)
         return;
     const float s = render.scale;
@@ -573,6 +611,7 @@ void renderNetloaderIconF(float cx, float cy, float radius, uint32_t color) {
 
 void renderSettingsIconF(float cx, float cy, float radius, uint32_t color) {
     closeOpenRun();
+    color = scaleAlpha(color);
     if (render.gear_texture == RenderTexture_None || radius <= 0.0f || (color >> 24) == 0)
         return;
     const float s = render.scale;
@@ -615,6 +654,7 @@ static void pushNineSlice(float x, float y, float w, float h, float r,
 
 void renderRoundedRectF(float x, float y, float w, float h, float radius, uint32_t color) {
     closeOpenRun();
+    color = scaleAlpha(color);
     if ((color >> 24) == 0)
         return;
     uint32_t c[9] = { color, color, color, color, color, color, color, color, color };
@@ -623,6 +663,7 @@ void renderRoundedRectF(float x, float y, float w, float h, float radius, uint32
 
 void renderSoftShadowF(float x, float y, float w, float h, float radius, float spread, uint8_t alpha) {
     closeOpenRun();
+    alpha = (uint8_t)((float)alpha * alpha_scale + 0.5f);
     if (render.shadow_texture == RenderTexture_None || alpha == 0)
         return;
     uint32_t col = ((uint32_t)alpha << 24); /* black with alpha */
@@ -791,7 +832,7 @@ void renderSwitch2FocusRingF(float x, float y, float w, float h, float radius, f
     const float s = render.scale;
     pushTexturedQuad((x - glow_pad_x) * s, (y - glow_pad_y) * s,
                      (x + w + glow_pad_x) * s, (y + h + glow_pad_y) * s,
-                     0.0f, 0.0f, 1.0f, 1.0f, 0xffffffffu, render.ring_texture);
+                     0.0f, 0.0f, 1.0f, 1.0f, scaleAlpha(0xffffffffu), render.ring_texture);
 }
 
 void renderSwitch2CircleFocusRingF(float cx, float cy, float radius, float thickness,
@@ -808,7 +849,7 @@ void renderSwitch2CircleFocusRingF(float cx, float cy, float radius, float thick
     const float s = render.scale;
     pushTexturedQuad((cx - draw_r) * s, (cy - draw_r) * s,
                      (cx + draw_r) * s, (cy + draw_r) * s,
-                     0.0f, 0.0f, 1.0f, 1.0f, 0xffffffffu, render.circle_ring_texture);
+                     0.0f, 0.0f, 1.0f, 1.0f, scaleAlpha(0xffffffffu), render.circle_ring_texture);
 }
 
 void renderForgetImage(const void *pixels) {
@@ -948,6 +989,9 @@ uint32_t renderGlyphAtlasGeneration(void) {
 void renderGlyph(int x, int y, uint32_t width, uint32_t height,
                  uint16_t atlas_x, uint16_t atlas_y, uint32_t color) {
     closeOpenRun();
+    color = scaleAlpha(color);
+    if ((color >> 24) == 0)
+        return;
     const float texel = 1.0f / ATLAS_SIZE;
     pushTexturedQuad((float)x, (float)y, (float)(x + (int)width), (float)(y + (int)height),
                      atlas_x * texel, atlas_y * texel,
@@ -1239,6 +1283,9 @@ void renderSetScale(uint32_t num, uint32_t den) {
 
 void renderFrameBegin(void) {
     render.count = 0;
+    /* A caller that faded a group of draws must not leak the factor into the
+     * next frame. */
+    alpha_scale = 1.0f;
     render_open_run.y = -1;
     memset(render.open_rects, 0, sizeof(render.open_rects));
     if (render.atlas_full)

@@ -21,6 +21,7 @@
 #include "switch2_sfx.h"
 #include "switch2_wallpaper.h"
 #include "switch2_groups.h"
+#include "switch2_bootvideo.h"
 #include "render.h"
 #include "../common/netloader.h"
 
@@ -72,6 +73,12 @@ enum {
     SET_BATTERY_PCT,
     SET_CLOCK_FORMAT,
     SET_TRANSITIONS,
+    SET_SHOW_HEADER,
+    SET_HIDE_FOLDERS,
+    SET_BOOT_VIDEO,
+    SET_BOOT_VIDEO_CLIP,
+    SET_BOOT_VIDEO_AUDIO,
+    SET_BOOT_VIDEO_SOURCE,
     SET_RESET_DEFAULTS,
     /* Appearance */
     SET_THEME,
@@ -82,12 +89,14 @@ enum {
     SET_CUSTOM_R,
     SET_CUSTOM_G,
     SET_CUSTOM_B,
+    SET_OPENING,
     /* Audio */
     SET_SOUNDS,
     SET_SFX_PACK,
     SET_SFX_VOL,
     SET_BGM_TRACK,
     SET_BGM_VOL,
+    SET_BOOT_VIDEO_VOL,
 };
 
 enum {
@@ -99,6 +108,16 @@ enum {
     ACCENT_EMERALD    = 5,
     ACCENT_CUSTOM_RGB = 6,
     ACCENT_COUNT      = 7,
+};
+
+/* How the home screen assembles itself on launch. */
+enum {
+    OPENING_STAGED  = 0, /* the Switch 2 cascade: dock pop, tiles, status bar */
+    OPENING_FADE    = 1, /* everything crossfades together */
+    OPENING_SLIDE   = 2, /* tiles rise into place, staggered */
+    OPENING_ZOOM    = 3, /* tiles grow into place, staggered */
+    OPENING_INSTANT = 4, /* no animation at all */
+    OPENING_COUNT   = 5,
 };
 
 #define MAX_MEDIA_FILES 64
@@ -116,6 +135,12 @@ typedef struct {
     int show_subtitle;      /* 0 = Off, 1 = On */
     int show_battery_pct;   /* 0 = Off, 1 = On */
     int clock_12h;          /* 0 = 24-Hour, 1 = 12-Hour */
+    int show_header;        /* 0 = Off (hide the badge and title), 1 = On */
+    int hide_folders;       /* 0 = Off, 1 = Hide folder entries from the lists */
+    int boot_video;         /* Switch2BootVideo_*: FirstOpening, Always, Never */
+    int boot_video_audio;   /* 0 = Off, 1 = Play the clip's own audio */
+    int boot_video_vol;     /* 0..100 */
+    int opening;            /* OPENING_*: how the home screen assembles */
     int wallpaper_dim;      /* 0..80 (step 10) */
     int accent_preset;      /* 0..ACCENT_COUNT-1 */
     int custom_r;           /* 0..255 */
@@ -124,6 +149,7 @@ typedef struct {
     int sfx_volume;         /* 0..100 */
     int bgm_volume;         /* 0..100 */
     char wallpaper[MEDIA_NAME_MAX]; /* "" = None */
+    char boot_video_clip[MEDIA_NAME_MAX]; /* "" = first clip, "__RANDOM__", or a folder */
     char sfx_pack[MEDIA_NAME_MAX];  /* "" = Built-in */
     char bgm_track[MEDIA_NAME_MAX]; /* "" = Off, "__PACK__" = Pack BGM, "__RANDOM__" = Random, else filename */
 } Switch2Settings;
@@ -140,6 +166,12 @@ static const Switch2Settings kDefaultCfg = {
     .show_subtitle = 1,
     .show_battery_pct = 0,
     .clock_12h = 0,
+    .show_header = 1,
+    .hide_folders = 0,
+    .boot_video = Switch2BootVideo_FirstOpening,
+    .boot_video_audio = 1,
+    .boot_video_vol = 80,
+    .opening = OPENING_STAGED,
     .wallpaper_dim = 30,
     .accent_preset = ACCENT_IRIDESCENT,
     .custom_r = 78,
@@ -148,6 +180,7 @@ static const Switch2Settings kDefaultCfg = {
     .sfx_volume = 100,
     .bgm_volume = 50,
     .wallpaper = "",
+    .boot_video_clip = "",
     .sfx_pack = "",
     .bgm_track = "",
 };
@@ -157,6 +190,11 @@ static ThemePreset s_system_preset = THEME_PRESET_DARK;
 static S2ViewMode s_prev_view = S2View_Carousel;
 static S2ViewMode s_last_view = S2View_Carousel;
 static float s_trans_t = 1.0f;
+
+/* Staggered intro cascade: on launch every tile fades in shortly after the one
+ * before it, so the home screen assembles itself. s_intro_t counts seconds
+ * since the UI appeared and stops at INTRO_TOTAL. */
+static float s_intro_t = 0.0f;
 
 /* Settings UI state */
 static S2SettingsCat s_settings_cat = S2Cat_General;
@@ -177,8 +215,33 @@ static menuEntry_s *s_launching_entry = NULL;
 static float s_launch_t = 0.0f;
 static bool s_launch_blackout = false;
 
+/* True while the boot clip's own audio has taken over the music channel. */
+static bool s_bv_audio_on = false;
+
 static float transSlideOffset(void);
 static void triggerTransition(void);
+static bool introRunning(void);
+static float introBackgroundAlpha(void);
+static float introTopBarAlpha(void);
+static float introDockCool(void);
+static float introDockIcons(void);
+static float introDockAlpha(void);
+static float introTileDark(int slot);
+static float introTileFrost(int slot);
+static void drawIntroTileDark(int slot, float x, float y, float w, float h, float radius);
+
+/* Where a tile is while the opening runs: it can drop in from below and grow
+ * into place, and it fades. Every field is neutral once it has arrived, so the
+ * staged style keeps placing tiles exactly where it always did. */
+typedef struct {
+    float dy;
+    float scale;
+    float alpha;
+} IntroTile;
+
+static IntroTile introTile(int slot);
+static void introTileBox(float x, float y, float size, const IntroTile *t,
+                         float *ox, float *oy, float *osz);
 
 /* Layout constants (logical 1280x720 coordinates, scaled natively to 1080p/4K) */
 #define SCREEN_W 1280.0f
@@ -557,6 +620,12 @@ static void switch2SettingsSave(void) {
     SAVE_INT("show_subtitle", s_cfg.show_subtitle);
     SAVE_INT("show_battery_pct", s_cfg.show_battery_pct);
     SAVE_INT("clock_12h", s_cfg.clock_12h);
+    SAVE_INT("show_header", s_cfg.show_header);
+    SAVE_INT("hide_folders", s_cfg.hide_folders);
+    SAVE_INT("boot_video", s_cfg.boot_video);
+    SAVE_INT("boot_video_audio", s_cfg.boot_video_audio);
+    SAVE_INT("boot_video_vol", s_cfg.boot_video_vol);
+    SAVE_INT("opening", s_cfg.opening);
     SAVE_INT("wallpaper_dim", s_cfg.wallpaper_dim);
     SAVE_INT("accent_preset", s_cfg.accent_preset);
     SAVE_INT("custom_r", s_cfg.custom_r);
@@ -565,6 +634,7 @@ static void switch2SettingsSave(void) {
     SAVE_INT("sfx_volume", s_cfg.sfx_volume);
     SAVE_INT("bgm_volume", s_cfg.bgm_volume);
     SAVE_STR("wallpaper", s_cfg.wallpaper);
+    SAVE_STR("boot_video_clip", s_cfg.boot_video_clip);
     SAVE_STR("sfx_pack", s_cfg.sfx_pack);
     SAVE_STR("bgm_track", s_cfg.bgm_track);
 
@@ -597,6 +667,12 @@ static void switch2SettingsLoad(void) {
         if (config_lookup_int(&cfg, "show_subtitle", &v))    s_cfg.show_subtitle    = v ? 1 : 0;
         if (config_lookup_int(&cfg, "show_battery_pct", &v)) s_cfg.show_battery_pct = v ? 1 : 0;
         if (config_lookup_int(&cfg, "clock_12h", &v))        s_cfg.clock_12h        = v ? 1 : 0;
+        if (config_lookup_int(&cfg, "show_header", &v))      s_cfg.show_header      = v ? 1 : 0;
+        if (config_lookup_int(&cfg, "hide_folders", &v))     s_cfg.hide_folders     = v ? 1 : 0;
+        if (config_lookup_int(&cfg, "boot_video", &v))       s_cfg.boot_video       = (v >= 0 && v <= 2) ? v : 0;
+        if (config_lookup_int(&cfg, "boot_video_audio", &v)) s_cfg.boot_video_audio = v ? 1 : 0;
+        if (config_lookup_int(&cfg, "boot_video_vol", &v))   s_cfg.boot_video_vol   = (v >= 0 && v <= 100) ? v : 80;
+        if (config_lookup_int(&cfg, "opening", &v))          s_cfg.opening          = (v >= 0 && v < OPENING_COUNT) ? v : 0;
         if (config_lookup_int(&cfg, "wallpaper_dim", &v))    s_cfg.wallpaper_dim    = (v >= 0 && v <= 80) ? v : 30;
         if (config_lookup_int(&cfg, "accent_preset", &v))    s_cfg.accent_preset    = (v >= 0 && v < ACCENT_COUNT) ? v : 0;
         if (config_lookup_int(&cfg, "custom_r", &v))         s_cfg.custom_r         = (v >= 0 && v <= 255) ? v : 78;
@@ -607,6 +683,10 @@ static void switch2SettingsLoad(void) {
         if (config_lookup_string(&cfg, "wallpaper", &str) && str) {
             strncpy(s_cfg.wallpaper, str, MEDIA_NAME_MAX - 1);
             s_cfg.wallpaper[MEDIA_NAME_MAX - 1] = '\0';
+        }
+        if (config_lookup_string(&cfg, "boot_video_clip", &str) && str) {
+            strncpy(s_cfg.boot_video_clip, str, MEDIA_NAME_MAX - 1);
+            s_cfg.boot_video_clip[MEDIA_NAME_MAX - 1] = '\0';
         }
         if (config_lookup_string(&cfg, "sfx_pack", &str) && str) {
             strncpy(s_cfg.sfx_pack, str, MEDIA_NAME_MAX - 1);
@@ -639,6 +719,10 @@ void switch2UiInit(ThemePreset system_preset) {
     s_view = (s_cfg.default_view == 1 || s_cfg.default_view == 3) ? S2View_Grid : S2View_Carousel;
     s_last_view = s_view;
     s_trans_t = 1.0f;
+    /* Start the launch cascade from the first frame. The boot clip, when it
+     * plays, holds the clock at zero until it ends. */
+    s_intro_t = 0.0f;
+    switch2BootVideoPrepare(s_cfg.boot_video, s_cfg.boot_video_clip);
 }
 
 void switch2UiExit(void) {
@@ -763,6 +847,11 @@ static void rebuildVisibleList(menu_s *menu) {
     bool filter_fav   = (!theme_active && !filter_group && s_favorites_only);
     bool hide_grouped = (!theme_active && !filter_group && !filter_fav &&
                          s_cfg.hide_grouped && switch2GroupsCount() > 0);
+    /* Folders are hidden on the home screen only: a folder opened on purpose
+     * still shows the folders it contains. */
+    bool hide_folders = (!theme_active && !filter_group && !filter_fav &&
+                         s_cfg.hide_folders && menu &&
+                         strcmp(menu->dirname, menuGetRootPath()) == 0);
 
     VisiblePair pairs[MAX_VISIBLE_ENTRIES];
     if (filter_group) {
@@ -781,6 +870,8 @@ static void rebuildVisibleList(menu_s *menu) {
     } else {
         int idx = 0;
         for (menuEntry_s *me = menu->firstEntry; me && s_visible_count < MAX_VISIBLE_ENTRIES; me = me->next, idx++) {
+            if (hide_folders && me->type == ENTRY_TYPE_FOLDER)
+                continue;
             if (filter_fav && !me->starred)
                 continue;
             if (hide_grouped && me->type == ENTRY_TYPE_FILE && switch2GroupsHasAppInAny(me->path))
@@ -979,22 +1070,29 @@ static void drawTopBar(menu_s *menu) {
     color_t txt = themeCurrent.textColor;
     const float bar_cy = 60.0f;
 
-    /* Left: Switch 2 circular badge */
-    float cx = 74.0f, cy = bar_cy, br = 24.0f;
-    uint32_t badge_bg = dark ? makeRGBA(46, 48, 56, 255) : makeRGBA(255, 255, 255, 255);
-    uint32_t badge_rim = dark ? makeRGBA(190, 194, 204, 255) : makeRGBA(185, 190, 200, 255);
-    renderSoftShadowF(cx - br, cy - br + 2.0f, br * 2.0f, br * 2.0f, br, 6.0f, dark ? 55 : 26);
-    renderCircleF(cx, cy, br + 2.0f, badge_rim);
-    renderCircleF(cx, cy, br, badge_bg);
-    renderRoundedRectF(cx - 11.0f, cy - 10.5f, 9.5f, 21.0f, 4.75f, makeRGBA(0, 195, 227, 255));
-    renderRoundedRectF(cx + 1.5f, cy - 10.5f, 9.5f, 21.0f, 4.75f, makeRGBA(255, 69, 84, 255));
+    /* The bar fades in late in the launch sequence. */
+    renderSetAlphaScale(introTopBarAlpha());
 
-    const char *title = "Homebrew Menu";
-    uint32_t tw = 0, th = 0;
-    GetTextDimensions(interuiregular18, title, &tw, &th);
-    DrawText(interuiregular18, 114, (uint32_t)(bar_cy + fontBaselineOffset(interuiregular18)), makeColorMuted(txt, dark ? 210 : 200), title);
+    /* Left: the Switch 2 circular badge and the title, when the header is on.
+     * With it off the view tag moves to the left edge. */
+    float tag_x = 74.0f;
+    if (s_cfg.show_header) {
+        float cx = 74.0f, cy = bar_cy, br = 24.0f;
+        uint32_t badge_bg = dark ? makeRGBA(46, 48, 56, 255) : makeRGBA(255, 255, 255, 255);
+        uint32_t badge_rim = dark ? makeRGBA(190, 194, 204, 255) : makeRGBA(185, 190, 200, 255);
+        renderSoftShadowF(cx - br, cy - br + 2.0f, br * 2.0f, br * 2.0f, br, 6.0f, dark ? 55 : 26);
+        renderCircleF(cx, cy, br + 2.0f, badge_rim);
+        renderCircleF(cx, cy, br, badge_bg);
+        renderRoundedRectF(cx - 11.0f, cy - 10.5f, 9.5f, 21.0f, 4.75f, makeRGBA(0, 195, 227, 255));
+        renderRoundedRectF(cx + 1.5f, cy - 10.5f, 9.5f, 21.0f, 4.75f, makeRGBA(255, 69, 84, 255));
 
-    float tag_x = 114.0f + (float)tw + 14.0f;
+        const char *title = "Homebrew Menu";
+        uint32_t tw = 0, th = 0;
+        GetTextDimensions(interuiregular18, title, &tw, &th);
+        DrawText(interuiregular18, 114, (uint32_t)(bar_cy + fontBaselineOffset(interuiregular18)), makeColorMuted(txt, dark ? 210 : 200), title);
+
+        tag_x = 114.0f + (float)tw + 14.0f;
+    }
 
     const char *tag_text = NULL;
     uint32_t tag_bg = dark ? makeRGBA(52, 54, 62, 255) : makeRGBA(218, 221, 228, 255);
@@ -1092,6 +1190,8 @@ static void drawTopBar(menu_s *menu) {
                  MakeColor(255, 255, 255, 255), appletStr);
     }
     #endif
+
+    renderSetAlphaScale(1.0f);
 }
 
 static void drawAppTile(menuEntry_s *me, float x, float y, float size, bool is_focused, float pop_amount) {
@@ -1407,26 +1507,40 @@ static void drawCarouselView(menu_s *menu) {
         bool is_active = (s_focus == S2Focus_Apps && i == s_sel);
         if (is_active)
             continue;
+        const IntroTile it = introTile(i);
+        float bx, by, bsz;
+        introTileBox(tx, tile_y, CAROUSEL_TILE_SZ, &it, &bx, &by, &bsz);
+        drawIntroTileDark(i, bx, by, bsz, bsz, bsz * 0.072f);
+        renderSetAlphaScale(it.alpha);
         if (i < gc)
-            drawGroupTileSquare(menu, i, tx, tile_y, CAROUSEL_TILE_SZ, false, 0.0f);
+            drawGroupTileSquare(menu, i, bx, by, bsz, false, 0.0f);
         else if (i < content_slots)
-            drawAppTile(s_visible[i - gc], tx, tile_y, CAROUSEL_TILE_SZ, false, 0.0f);
+            drawAppTile(s_visible[i - gc], bx, by, bsz, false, 0.0f);
         else
-            drawAllSoftwareEndTile(tx, tile_y, CAROUSEL_TILE_SZ, false, 0.0f);
+            drawAllSoftwareEndTile(bx, by, bsz, false, 0.0f);
+        renderSetAlphaScale(1.0f);
     }
 
     if (s_focus == S2Focus_Apps && s_sel >= 0 && s_sel < total_slots) {
         float focused_x = CAROUSEL_START_X + (float)s_sel * CAROUSEL_STRIDE - s_scroll_x;
+        const IntroTile it = introTile(s_sel);
+        float bx, by, bsz;
+        introTileBox(focused_x, tile_y, CAROUSEL_TILE_SZ, &it, &bx, &by, &bsz);
+        drawIntroTileDark(s_sel, bx, by, bsz, bsz, bsz * 0.072f);
+        renderSetAlphaScale(it.alpha);
+        const float title_cx = bx + bsz * 0.5f;
+        const float title_y = 152.0f + slide_y + it.dy;
         if (s_sel < gc) {
-            drawGroupTileSquare(menu, s_sel, focused_x, tile_y, CAROUSEL_TILE_SZ, true, s_app_pop);
-            drawGroupHeaderInfo(menu, s_sel, focused_x + CAROUSEL_TILE_SZ * 0.5f, 152.0f + slide_y);
+            drawGroupTileSquare(menu, s_sel, bx, by, bsz, true, s_app_pop);
+            drawGroupHeaderInfo(menu, s_sel, title_cx, title_y);
         } else if (s_sel < content_slots) {
-            drawAppTile(s_visible[s_sel - gc], focused_x, tile_y, CAROUSEL_TILE_SZ, true, s_app_pop);
-            drawFocusedHeaderInfo(s_visible[s_sel - gc], focused_x + CAROUSEL_TILE_SZ * 0.5f, 152.0f + slide_y, false);
+            drawAppTile(s_visible[s_sel - gc], bx, by, bsz, true, s_app_pop);
+            drawFocusedHeaderInfo(s_visible[s_sel - gc], title_cx, title_y, false);
         } else {
-            drawAllSoftwareEndTile(focused_x, tile_y, CAROUSEL_TILE_SZ, true, s_app_pop);
-            drawFocusedHeaderInfo(NULL, focused_x + CAROUSEL_TILE_SZ * 0.5f, 162.0f + slide_y, true);
+            drawAllSoftwareEndTile(bx, by, bsz, true, s_app_pop);
+            drawFocusedHeaderInfo(NULL, title_cx, title_y + 10.0f, true);
         }
+        renderSetAlphaScale(1.0f);
     }
 }
 
@@ -1457,10 +1571,16 @@ static void drawGridView(menu_s *menu) {
             continue;
         if (s_focus == S2Focus_Apps && i == s_sel)
             continue;
+        const IntroTile it = introTile(i);
+        float bx, by, bsz;
+        introTileBox(tx, ty, GRID_TILE_SZ, &it, &bx, &by, &bsz);
+        drawIntroTileDark(i, bx, by, bsz, bsz, bsz * 0.072f);
+        renderSetAlphaScale(it.alpha);
         if (i < gc)
-            drawGroupTileSquare(menu, i, tx, ty, GRID_TILE_SZ, false, 0.0f);
+            drawGroupTileSquare(menu, i, bx, by, bsz, false, 0.0f);
         else
-            drawAppTile(s_visible[i - gc], tx, ty, GRID_TILE_SZ, false, 0.0f);
+            drawAppTile(s_visible[i - gc], bx, by, bsz, false, 0.0f);
+        renderSetAlphaScale(1.0f);
     }
 
     if (s_focus == S2Focus_Apps && s_sel >= 0 && s_sel < content_slots) {
@@ -1469,10 +1589,16 @@ static void drawGridView(menu_s *menu) {
         float tx = GRID_START_X + (float)col * GRID_STRIDE_X;
         float ty = GRID_START_Y + (float)row * GRID_STRIDE_Y - s_grid_scroll_y + slide_y;
         if (ty + GRID_TILE_SZ >= GRID_CLIP_TOP - 20.0f && ty <= GRID_CLIP_BOTTOM + 20.0f) {
+            const IntroTile it = introTile(s_sel);
+            float bx, by, bsz;
+            introTileBox(tx, ty, GRID_TILE_SZ, &it, &bx, &by, &bsz);
+            drawIntroTileDark(s_sel, bx, by, bsz, bsz, bsz * 0.072f);
+            renderSetAlphaScale(it.alpha);
             if (s_sel < gc)
-                drawGroupTileSquare(menu, s_sel, tx, ty, GRID_TILE_SZ, true, s_app_pop);
+                drawGroupTileSquare(menu, s_sel, bx, by, bsz, true, s_app_pop);
             else
-                drawAppTile(s_visible[s_sel - gc], tx, ty, GRID_TILE_SZ, true, s_app_pop);
+                drawAppTile(s_visible[s_sel - gc], bx, by, bsz, true, s_app_pop);
+            renderSetAlphaScale(1.0f);
         }
     }
 
@@ -1617,7 +1743,14 @@ static void drawGroupsView(menu_s *menu) {
             continue;
         if (s_focus == S2Focus_Apps && i == s_group_sel)
             continue;
-        drawGroupCard(menu, i, tx, ty, false, 0.0f);
+        /* The group cards keep their size; only the arrival offset and the
+         * fade apply to them. */
+        const IntroTile it = introTile(i);
+        const float card_y = ty + it.dy;
+        drawIntroTileDark(i, tx, card_y, GROUPS_CARD_W, GROUPS_CARD_H, 16.0f);
+        renderSetAlphaScale(it.alpha);
+        drawGroupCard(menu, i, tx, card_y, false, 0.0f);
+        renderSetAlphaScale(1.0f);
     }
 
     if (s_focus == S2Focus_Apps && s_group_sel >= 0 && s_group_sel < total_cards) {
@@ -1625,8 +1758,14 @@ static void drawGroupsView(menu_s *menu) {
         int row = s_group_sel / GROUPS_COLS;
         float tx = GROUPS_START_X + (float)col * GROUPS_STRIDE_X;
         float ty = GROUPS_START_Y + (float)row * GROUPS_STRIDE_Y - s_groups_scroll_y + slide_y;
-        if (ty + GROUPS_CARD_H >= GROUPS_CLIP_TOP - 24.0f && ty <= GROUPS_CLIP_BOT + 24.0f)
-            drawGroupCard(menu, s_group_sel, tx, ty, true, s_app_pop);
+        if (ty + GROUPS_CARD_H >= GROUPS_CLIP_TOP - 24.0f && ty <= GROUPS_CLIP_BOT + 24.0f) {
+            const IntroTile it = introTile(s_group_sel);
+            const float card_y = ty + it.dy;
+            drawIntroTileDark(s_group_sel, tx, card_y, GROUPS_CARD_W, GROUPS_CARD_H, 16.0f);
+            renderSetAlphaScale(it.alpha);
+            drawGroupCard(menu, s_group_sel, tx, card_y, true, s_app_pop);
+            renderSetAlphaScale(1.0f);
+        }
     }
 
     /* Top & bottom occlusion bands */
@@ -1775,11 +1914,15 @@ static void drawPillIconSymbol(int idx, float cx, float cy, float scale, uint32_
 static void drawBottomPillBar(void) {
     bool dark = isDarkTheme();
     color_t accent = getAccentColor(dark);
+    /* The cascade arrives as a white wash; the other styles just fade in. */
+    const float dock_a = introDockAlpha();
 
     uint32_t pill_bg = dark ? makeRGBA(45, 45, 49, 245) : makeRGBA(255, 255, 255, 248);
 
+    renderSetAlphaScale(dock_a);
     renderSoftShadowF(PILL_X, PILL_Y + 5.0f, PILL_W, PILL_H, PILL_H * 0.5f, 16.0f, dark ? 105 : 38);
     renderRoundedRectF(PILL_X, PILL_Y, PILL_W, PILL_H, PILL_H * 0.5f, pill_bg);
+    renderSetAlphaScale(1.0f);
 
     uint32_t icon_colors[PILL_COUNT] = {
         makeRGBA(42, 206, 232, 255),
@@ -1796,6 +1939,8 @@ static void drawBottomPillBar(void) {
     uint32_t rc1 = 0, rc2 = 0;
     getFocusRingColors(&rc1, &rc2);
 
+    /* The icons stay faint silhouettes while the bar is overexposed. */
+    renderSetAlphaScale(introDockIcons() * dock_a);
     for (int i = 0; i < PILL_COUNT; i++) {
         float cx = pillButtonCenterX(i);
         float cy = PILL_CENTER_Y;
@@ -1828,6 +1973,27 @@ static void drawBottomPillBar(void) {
             float lx = cx - (float)lw * 0.5f;
             float ly = PILL_Y + PILL_H + 28.0f;
             DrawText(interuiregular18, (uint32_t)lx, (uint32_t)ly, accent, lbl);
+        }
+    }
+    renderSetAlphaScale(1.0f);
+
+    /* The pop: the bar lands as overexposed white, burns through warm cream
+     * and golden amber, then cools to the translucent glass above. */
+    if (introRunning()) {
+        const float cool = introDockCool();
+        if (cool < 1.0f) {
+            uint32_t wash;
+            if (cool < 0.45f) {
+                const float p = cool / 0.45f;
+                wash = makeRGBA(255, (uint8_t)(255.0f - 18.0f * p),
+                                (uint8_t)(255.0f - 40.0f * p), 255);
+            } else {
+                const float p = (cool - 0.45f) / 0.55f;
+                wash = makeRGBA(255, (uint8_t)(237.0f - 90.0f * p),
+                                (uint8_t)(215.0f - 155.0f * p),
+                                (uint8_t)((1.0f - p) * 235.0f));
+            }
+            renderRoundedRectF(PILL_X, PILL_Y, PILL_W, PILL_H, PILL_H * 0.5f, wash);
         }
     }
 }
@@ -1940,6 +2106,12 @@ static int getCategoryItems(S2SettingsCat cat, int *out_ids) {
         out_ids[n++] = SET_BATTERY_PCT;
         out_ids[n++] = SET_CLOCK_FORMAT;
         out_ids[n++] = SET_TRANSITIONS;
+        out_ids[n++] = SET_SHOW_HEADER;
+        out_ids[n++] = SET_HIDE_FOLDERS;
+        out_ids[n++] = SET_BOOT_VIDEO;
+        out_ids[n++] = SET_BOOT_VIDEO_CLIP;
+        out_ids[n++] = SET_BOOT_VIDEO_AUDIO;
+        out_ids[n++] = SET_BOOT_VIDEO_SOURCE;
         out_ids[n++] = SET_RESET_DEFAULTS;
     } else if (cat == S2Cat_Appearance) {
         out_ids[n++] = SET_THEME;
@@ -1952,12 +2124,14 @@ static int getCategoryItems(S2SettingsCat cat, int *out_ids) {
             out_ids[n++] = SET_CUSTOM_G;
             out_ids[n++] = SET_CUSTOM_B;
         }
+        out_ids[n++] = SET_OPENING;
     } else if (cat == S2Cat_Audio) {
         out_ids[n++] = SET_SOUNDS;
         out_ids[n++] = SET_SFX_PACK;
         out_ids[n++] = SET_SFX_VOL;
         out_ids[n++] = SET_BGM_TRACK;
         out_ids[n++] = SET_BGM_VOL;
+        out_ids[n++] = SET_BOOT_VIDEO_VOL;
     }
     return n;
 }
@@ -1972,7 +2146,13 @@ static const char *settingLabel(int id) {
     case SET_BATTERY_PCT:    return "Battery Percentage";
     case SET_CLOCK_FORMAT:   return "Clock Format";
     case SET_TRANSITIONS:    return "Transitions";
-    case SET_RESET_DEFAULTS: return "Reset to Defaults";
+    case SET_SHOW_HEADER:    return "Header Logo & Title";
+    case SET_HIDE_FOLDERS:   return "Hide Folders";
+    case SET_BOOT_VIDEO:        return "Boot Video";
+    case SET_BOOT_VIDEO_CLIP:   return "Boot Video Clip";
+    case SET_BOOT_VIDEO_AUDIO:  return "Boot Video Audio";
+    case SET_BOOT_VIDEO_SOURCE: return "Rebuild Boot Frames";
+    case SET_RESET_DEFAULTS:    return "Reset to Defaults";
     case SET_THEME:          return "Theme";
     case SET_WALLPAPER:      return "Wallpaper";
     case SET_WALLPAPER_DIM:  return "Wallpaper Dimming";
@@ -1981,11 +2161,13 @@ static const char *settingLabel(int id) {
     case SET_CUSTOM_R:       return "Custom Red";
     case SET_CUSTOM_G:       return "Custom Green";
     case SET_CUSTOM_B:       return "Custom Blue";
+    case SET_OPENING:        return "Opening Transition";
     case SET_SOUNDS:         return "UI Sounds";
     case SET_SFX_PACK:       return "Sound Pack (.zip)";
     case SET_SFX_VOL:        return "SFX Volume";
     case SET_BGM_TRACK:      return "Background Music";
     case SET_BGM_VOL:        return "BGM Volume";
+    case SET_BOOT_VIDEO_VOL: return "Boot Video Volume";
     default:                 return "";
     }
 }
@@ -2020,6 +2202,44 @@ static void formatSettingValue(int id, char *buf, size_t sz) {
         break;
     case SET_TRANSITIONS:
         snprintf(buf, sz, "%s", s_cfg.transitions == 0 ? "Slide & Fade" : (s_cfg.transitions == 1 ? "Fade" : "Instant"));
+        break;
+    case SET_SHOW_HEADER:
+        snprintf(buf, sz, "%s", s_cfg.show_header ? "Show" : "Hidden");
+        break;
+    case SET_HIDE_FOLDERS:
+        snprintf(buf, sz, "%s", s_cfg.hide_folders ? "Hidden" : "Show");
+        break;
+    case SET_BOOT_VIDEO:
+        if (!switch2BootVideoAvailable())
+            snprintf(buf, sz, "No frames");
+        else
+            snprintf(buf, sz, "%s (%d frames)",
+                     s_cfg.boot_video == Switch2BootVideo_Always ? "Always" :
+                     (s_cfg.boot_video == Switch2BootVideo_Never ? "Never"
+                                                                 : "First Opening"),
+                     switch2BootVideoFrameCount());
+        break;
+    case SET_BOOT_VIDEO_CLIP: {
+        const char *label = switch2BootVideoActiveClipLabel();
+        if (strcmp(s_cfg.boot_video_clip, SWITCH2_BOOTVIDEO_RANDOM) == 0)
+            snprintf(buf, sz, "Random (%s)", label[0] ? label : "none yet");
+        else if (label[0])
+            snprintf(buf, sz, "%s", label);
+        else
+            snprintf(buf, sz, "None found");
+        break;
+    }
+    case SET_BOOT_VIDEO_AUDIO:
+        if (!switch2BootVideoAudioPath()[0])
+            snprintf(buf, sz, "No audio in this clip");
+        else
+            snprintf(buf, sz, "%s", s_cfg.boot_video_audio ? "On" : "Off");
+        break;
+    case SET_BOOT_VIDEO_SOURCE:
+        if (switch2BootVideoSourceName()[0])
+            snprintf(buf, sz, "%s", switch2BootVideoSourceName());
+        else
+            snprintf(buf, sz, "Drop a video in bootvideo/");
         break;
     case SET_RESET_DEFAULTS:
         snprintf(buf, sz, "%s", s_reset_armed ? "Press A again to confirm" : "Reset");
@@ -2071,6 +2291,17 @@ static void formatSettingValue(int id, char *buf, size_t sz) {
     case SET_BGM_VOL:
         snprintf(buf, sz, "%d%%", s_cfg.bgm_volume);
         break;
+    case SET_BOOT_VIDEO_VOL:
+        snprintf(buf, sz, "%d%%", s_cfg.boot_video_vol);
+        break;
+    case SET_OPENING: {
+        static const char *kNames[OPENING_COUNT] = {
+            "Staged", "Fade", "Slide Up", "Zoom", "Instant"
+        };
+        int idx = (s_cfg.opening >= 0 && s_cfg.opening < OPENING_COUNT) ? s_cfg.opening : 0;
+        snprintf(buf, sz, "%s", kNames[idx]);
+        break;
+    }
     default:
         buf[0] = '\0';
         break;
@@ -2118,6 +2349,35 @@ static void cycleBgmSelection(int delta) {
     s_cfg.bgm_track[MEDIA_NAME_MAX - 1] = '\0';
 }
 
+/* Steps through the clips on the card and then Random, and switches to the
+ * one landed on so the choice can be seen straight away. */
+static void cycleBootVideoClip(int delta) {
+    const int clips = switch2BootVideoClipCount();
+    const int total = clips + 1;   /* the last entry is Random */
+
+    int cur = 0;
+    if (s_cfg.boot_video_clip[0]) {
+        if (strcmp(s_cfg.boot_video_clip, SWITCH2_BOOTVIDEO_RANDOM) == 0) {
+            cur = clips;
+        } else {
+            for (int i = 0; i < clips; i++) {
+                if (strcmp(s_cfg.boot_video_clip, switch2BootVideoClipName(i)) == 0) {
+                    cur = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    const int next = (cur + delta + total) % total;
+    if (next == clips)
+        snprintf(s_cfg.boot_video_clip, sizeof(s_cfg.boot_video_clip), "%s", SWITCH2_BOOTVIDEO_RANDOM);
+    else
+        snprintf(s_cfg.boot_video_clip, sizeof(s_cfg.boot_video_clip), "%s", switch2BootVideoClipName(next));
+
+    switch2BootVideoSelectClip(s_cfg.boot_video_clip);
+}
+
 static void changeSettingById(int id, int delta, bool is_a_press) {
     if (id != SET_RESET_DEFAULTS)
         s_reset_armed = false;
@@ -2155,6 +2415,30 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
         break;
     case SET_TRANSITIONS:
         s_cfg.transitions = (s_cfg.transitions + delta + 3) % 3;
+        break;
+    case SET_SHOW_HEADER:
+        s_cfg.show_header = s_cfg.show_header ? 0 : 1;
+        break;
+    case SET_HIDE_FOLDERS:
+        s_cfg.hide_folders = s_cfg.hide_folders ? 0 : 1;
+        s_sel = 0;
+        s_scroll_x = 0.0f;
+        s_grid_scroll_y = 0.0f;
+        rebuildVisibleList(menuGetCurrent());
+        break;
+    case SET_BOOT_VIDEO:
+        s_cfg.boot_video = (s_cfg.boot_video + delta + 3) % 3;
+        break;
+    case SET_BOOT_VIDEO_CLIP:
+        cycleBootVideoClip(delta);
+        break;
+    case SET_BOOT_VIDEO_AUDIO:
+        s_cfg.boot_video_audio = s_cfg.boot_video_audio ? 0 : 1;
+        break;
+    case SET_BOOT_VIDEO_SOURCE:
+        /* Turns the video on the card into frames again, for when it has been
+         * replaced or the frames were deleted. */
+        switch2BootVideoRequestRebuild();
         break;
     case SET_RESET_DEFAULTS:
         if (!is_a_press) return;
@@ -2212,6 +2496,9 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
         if (s_cfg.custom_b < 0) s_cfg.custom_b = 0;
         if (s_cfg.custom_b > 255) s_cfg.custom_b = 255;
         break;
+    case SET_OPENING:
+        s_cfg.opening = (s_cfg.opening + delta + OPENING_COUNT) % OPENING_COUNT;
+        break;
     case SET_SOUNDS:
         s_cfg.ui_sounds = s_cfg.ui_sounds ? 0 : 1;
         switch2SfxSetEnabled(s_cfg.ui_sounds != 0);
@@ -2235,6 +2522,15 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
         if (s_cfg.bgm_volume < 0) s_cfg.bgm_volume = 0;
         if (s_cfg.bgm_volume > 100) s_cfg.bgm_volume = 100;
         switch2BgmSetVolume(s_cfg.bgm_volume);
+        break;
+    case SET_BOOT_VIDEO_VOL:
+        s_cfg.boot_video_vol += delta * 10;
+        if (s_cfg.boot_video_vol < 0) s_cfg.boot_video_vol = 0;
+        if (s_cfg.boot_video_vol > 100) s_cfg.boot_video_vol = 100;
+        /* The music channel is shared, so only touch it while the clip has
+         * it. */
+        if (s_bv_audio_on)
+            switch2BgmSetVolume(s_cfg.boot_video_vol);
         break;
     }
 
@@ -2269,6 +2565,179 @@ static float transSlideOffset(void) {
 
 static void triggerTransition(void) {
     s_trans_t = (s_cfg.transitions == 2) ? 1.0f : 0.0f;
+}
+
+/* --- Launch sequence ------------------------------------------------------
+ * One clock, s_intro_t in seconds, drives the whole opening. It starts when
+ * the boot clip ends, or at once when there is none.
+ *   0.00  only the base colour
+ *   0.15  the wallpaper starts rising
+ *   0.55  the dock pops in as an overexposed white bar
+ *   0.85  the first tile snaps in as a dark recessed cutout
+ *   1.10  the wallpaper has finished rising
+ *   1.25  the status bar fades in
+ *   1.60  the dock has cooled to its resting glass look
+ *   3.40  the last staggered tile has bloomed
+ * The dock and the status bar carry their own stage; everything else is a
+ * plain ramp, so a single function per element is enough.
+ */
+#define INTRO_DOCK_IN      0.55f
+#define INTRO_DOCK_OUT     1.60f
+#define INTRO_TILE_IN      0.85f
+#define INTRO_TILE_STAGGER 0.35f
+#define INTRO_TILE_SNAP    0.30f
+#define INTRO_TILE_BLOOM   0.55f
+#define INTRO_TILE_LIMIT   5
+#define INTRO_BG_IN        0.15f
+#define INTRO_BG_OUT       1.10f
+#define INTRO_BAR_IN       1.25f
+#define INTRO_BAR_OUT      1.80f
+#define INTRO_TOTAL        3.40f
+
+/* The styles other than the cascade share one set of timings: the background
+ * leads, the tiles follow, the dock and the status bar come last. */
+#define INTRO_ALT_BG_IN    0.05f
+#define INTRO_ALT_BG_OUT   0.55f
+#define INTRO_ALT_TILE_IN  0.10f
+#define INTRO_ALT_TILE_OUT 0.60f
+#define INTRO_ALT_MOVE     0.50f   /* how long a tile takes to reach its place */
+#define INTRO_ALT_DOCK_IN  0.30f
+#define INTRO_ALT_DOCK_OUT 0.90f
+#define INTRO_ALT_BAR_IN   0.45f
+#define INTRO_ALT_BAR_OUT  1.00f
+#define INTRO_SLIDE_DIST   48.0f   /* logical px a tile rises from */
+#define INTRO_ZOOM_FROM    0.84f
+
+/* Cubic ease-out ramp from 0 to 1 between start and end. */
+static float introRamp(float start, float end) {
+    if (s_intro_t <= start)
+        return 0.0f;
+    if (s_intro_t >= end)
+        return 1.0f;
+    const float p = (s_intro_t - start) / (end - start);
+    const float inv = 1.0f - p;
+    return 1.0f - inv * inv * inv;
+}
+
+static bool introRunning(void) {
+    return s_intro_t < INTRO_TOTAL;
+}
+
+/* Only the cascade uses the dark cutouts and the dock wash; every other style
+ * is a straight arrival. */
+static bool introIsStaged(void) {
+    return s_cfg.opening == OPENING_STAGED;
+}
+
+static float introBackgroundAlpha(void) {
+    if (s_cfg.opening == OPENING_INSTANT)
+        return 1.0f;
+    if (introIsStaged())
+        return introRamp(INTRO_BG_IN, INTRO_BG_OUT);
+    return introRamp(INTRO_ALT_BG_IN, INTRO_ALT_BG_OUT);
+}
+
+static float introTopBarAlpha(void) {
+    switch (s_cfg.opening) {
+    case OPENING_INSTANT: return 1.0f;
+    case OPENING_STAGED:  return introRamp(INTRO_BAR_IN, INTRO_BAR_OUT);
+    case OPENING_SLIDE:   return introRamp(0.50f, 1.05f);
+    case OPENING_ZOOM:    return introRamp(0.45f, 1.00f);
+    default:              return introRamp(INTRO_ALT_BAR_IN, INTRO_ALT_BAR_OUT);
+    }
+}
+
+/* Dock: 0 = overexposed white, 1 = the resting glass look. */
+static float introDockCool(void) {
+    if (!introIsStaged())
+        return 1.0f;   /* no wash to burn off */
+    return introRamp(INTRO_DOCK_IN, INTRO_DOCK_OUT);
+}
+
+/* The icons stay faint silhouettes until the wash has burned off. */
+static float introDockIcons(void) {
+    if (!introIsStaged())
+        return 1.0f;
+    return introRamp(INTRO_DOCK_IN + 0.25f, INTRO_DOCK_OUT);
+}
+
+/* The whole bar, for the styles that fade in rather than pop. */
+static float introDockAlpha(void) {
+    switch (s_cfg.opening) {
+    case OPENING_INSTANT: return 1.0f;
+    case OPENING_STAGED:  return 1.0f;   /* the wash covers its arrival */
+    case OPENING_SLIDE:   return introRamp(0.35f, 0.95f);
+    case OPENING_ZOOM:    return introRamp(0.30f, 0.90f);
+    default:              return introRamp(INTRO_ALT_DOCK_IN, INTRO_ALT_DOCK_OUT);
+    }
+}
+
+/* Tiles: each slot starts a little later than the one before it. */
+static float introTileStart(int slot) {
+    if (slot < 0)
+        slot = 0;
+    if (slot > INTRO_TILE_LIMIT)
+        slot = INTRO_TILE_LIMIT;
+    return INTRO_TILE_IN + (float)slot * INTRO_TILE_STAGGER;
+}
+
+/* The staggered arrival that the slide and zoom styles share. */
+static float introTileArrive(int slot) {
+    const float start = introTileStart(slot) + INTRO_ALT_TILE_IN;
+    return introRamp(start, start + INTRO_ALT_MOVE);
+}
+
+/* 1 while the tile is the dark recessed cutout, 0 once that has cleared. */
+static float introTileDark(int slot) {
+    if (!introIsStaged())
+        return 0.0f;
+    const float start = introTileStart(slot);
+    return 1.0f - introRamp(start, start + INTRO_TILE_SNAP);
+}
+
+/* 0 before the tile is there at all, 1 once it has fully arrived. */
+static float introTileFrost(int slot) {
+    switch (s_cfg.opening) {
+    case OPENING_INSTANT:
+        return 1.0f;
+    case OPENING_STAGED: {
+        const float start = introTileStart(slot) + INTRO_TILE_SNAP;
+        return introRamp(start, start + INTRO_TILE_BLOOM);
+    }
+    case OPENING_SLIDE:
+    case OPENING_ZOOM:
+        return introTileArrive(slot);
+    default:
+        return introRamp(INTRO_ALT_TILE_IN, INTRO_ALT_TILE_OUT);
+    }
+}
+
+static IntroTile introTile(int slot) {
+    IntroTile t = { 0.0f, 1.0f, introTileFrost(slot) };
+    if (s_cfg.opening == OPENING_SLIDE) {
+        t.dy = (1.0f - introTileArrive(slot)) * INTRO_SLIDE_DIST;
+    } else if (s_cfg.opening == OPENING_ZOOM) {
+        t.scale = INTRO_ZOOM_FROM + (1.0f - INTRO_ZOOM_FROM) * introTileArrive(slot);
+    }
+    return t;
+}
+
+/* Places a tile: it shrinks about its own centre and drops in from below, so
+ * the neutral case hands back exactly the box that was passed in. */
+static void introTileBox(float x, float y, float size, const IntroTile *t,
+                         float *ox, float *oy, float *osz) {
+    const float s = size * t->scale;
+    *osz = s;
+    *ox = x + (size - s) * 0.5f;
+    *oy = y + (size - s) * 0.5f + t->dy;
+}
+
+/* The recessed cutout a tile is first seen as. */
+static void drawIntroTileDark(int slot, float x, float y, float w, float h, float radius) {
+    const float dark = introTileDark(slot);
+    if (dark <= 0.0f)
+        return;
+    renderRoundedRectF(x, y, w, h, radius, makeRGBA(12, 9, 7, (uint8_t)(dark * 210.0f)));
 }
 
 static void drawSettingsView(void) {
@@ -2486,6 +2955,11 @@ static void updateAnimations(void) {
         if (s_trans_t > 1.0f) s_trans_t = 1.0f;
     }
 
+    /* Advance the launch cascade (60 fps). It is held at zero while the boot
+     * clip has the screen, so the sequence starts when the clip ends. */
+    if (!switch2BootVideoActive() && s_intro_t < INTRO_TOTAL)
+        s_intro_t += 1.0f / 60.0f;
+
     /* Advance Switch 2 launch animation (~200ms = 12 frames at 60fps) */
     if (s_launching_entry) {
         s_launch_t += 0.085f;
@@ -2529,15 +3003,98 @@ static void drawTransitionVeil(void) {
     }
 }
 
+/* Shown while a video file on the card is being turned into frames. */
+static void drawBootVideoProgress(void) {
+    const bool dark = isDarkTheme();
+    const color_t txt = themeCurrent.textColor;
+    const color_t muted = makeColorMuted(txt, dark ? 170 : 160);
+    const color_t accent = getAccentColor(dark);
+    const float cx = SCREEN_W * 0.5f;
+
+    renderRectF(0.0f, 0.0f, SCREEN_W, SCREEN_H, themeCurrent.backgroundColor.abgr | 0xff000000u);
+
+    const char *title = "Preparing Boot Video";
+    uint32_t tw = 0, th = 0;
+    GetTextDimensions(interuimedium30, title, &tw, &th);
+    DrawText(interuimedium30, (uint32_t)(cx - (float)tw * 0.5f), 292, txt, title);
+
+    const char *src = switch2BootVideoSourceName();
+    if (src && src[0]) {
+        DrawTextTruncate(interuiregular18, (uint32_t)(cx - 280.0f), 336,
+                         muted, src, 560, "...");
+    }
+
+    const float bw = 520.0f, bh = 10.0f;
+    const float bx = cx - bw * 0.5f, by = 382.0f;
+    renderRoundedRectF(bx, by, bw, bh, bh * 0.5f,
+                       dark ? makeRGBA(58, 60, 70, 255) : makeRGBA(214, 218, 226, 255));
+    const float p = switch2BootVideoProgress();
+    if (p > 0.0f) {
+        float fw = bw * p;
+        if (fw < bh) fw = bh;
+        renderRoundedRectF(bx, by, fw, bh, bh * 0.5f, accent.abgr | 0xff000000u);
+    }
+
+    char countBuf[64];
+    snprintf(countBuf, sizeof(countBuf), "%d%%   %d / %d frames",
+             (int)(p * 100.0f + 0.5f),
+             switch2BootVideoProgressDone(), switch2BootVideoProgressTotal());
+    uint32_t nw = 0, nh = 0;
+    GetTextDimensions(interuiregular14, countBuf, &nw, &nh);
+    DrawText(interuiregular14, (uint32_t)(cx - (float)nw * 0.5f),
+             (uint32_t)(by + 32.0f), muted, countBuf);
+
+    const char *hint = "This only happens once.   B  Skip";
+    uint32_t hw = 0, hh = 0;
+    GetTextDimensions(interuiregular14, hint, &hw, &hh);
+    DrawText(interuiregular14, (uint32_t)(cx - (float)hw * 0.5f), 470, muted, hint);
+}
+
+/* The clip's own audio, when it has any, takes over the music channel for as
+ * long as the clip runs, and the configured background music comes back when
+ * it ends or is skipped. */
+static void syncBootVideoAudio(void) {
+    const char *audio = switch2BootVideoAudioPath();
+    const bool want = (s_cfg.boot_video_audio != 0) &&
+                      switch2BootVideoActive() && audio[0];
+    if (want == s_bv_audio_on)
+        return;
+
+    if (want) {
+        switch2BgmSetVolume(s_cfg.boot_video_vol);
+        switch2BgmPlayFile(audio);
+        s_bv_audio_on = true;
+    } else {
+        s_bv_audio_on = false;
+        switch2BgmStop();
+        switch2ApplyBgm();
+    }
+}
+
 void switch2MenuDraw(void) {
     menu_s *menu = menuGetCurrent();
+
+    /* Building the frames from a video file takes over the screen first. */
+    if (switch2BootVideoBusy()) {
+        drawBootVideoProgress();
+        return;
+    }
+
+    /* The boot clip owns the screen until it has run out. */
+    if (switch2BootVideoActive()) {
+        switch2BootVideoFrame();
+        return;
+    }
+
     rebuildVisibleList(menu);
     updateAnimations();
 
     /* Base Switch 2 background */
     renderRectF(0.0f, 0.0f, SCREEN_W, SCREEN_H, themeCurrent.backgroundColor.abgr | 0xff000000u);
 
-    /* Custom SD wallpaper (priority) or .romfs theme background image */
+    /* Custom SD wallpaper (priority) or .romfs theme background image. The
+     * wallpaper rises out of the base colour early in the sequence. */
+    renderSetAlphaScale(introBackgroundAlpha());
     if (switch2WallpaperIsLoaded()) {
         switch2WallpaperDraw(s_cfg.wallpaper_dim);
     } else {
@@ -2550,6 +3107,7 @@ void switch2MenuDraw(void) {
                                0.0f, 0.0f, SCREEN_W, SCREEN_H, fmt, 0xffffffffu);
         }
     }
+    renderSetAlphaScale(1.0f);
 
     if (s_view == S2View_Settings) {
         drawSettingsView();
@@ -2579,7 +3137,26 @@ void switch2MenuDraw(void) {
 
 bool switch2MenuUpdate(u64 down) {
     menu_s *menu = menuGetCurrent();
+
+    syncBootVideoAudio();
+
+    /* While the frames are being built the menu stays out of the way; B is
+     * the only thing it listens for. */
+    if (switch2BootVideoBusy()) {
+        if (down & HidNpadButton_B)
+            switch2BootVideoCancelExtraction();
+        switch2BootVideoStep();
+        return false;
+    }
+
     rebuildVisibleList(menu);
+
+    /* The boot clip swallows input, except for a skip. */
+    if (switch2BootVideoActive()) {
+        if (down & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus))
+            switch2BootVideoEnd();
+        return false;
+    }
 
     /* Lock input during 200ms launch animation */
     if (s_launching_entry)
@@ -2599,6 +3176,9 @@ bool switch2MenuUpdate(u64 down) {
             switch2SfxPlay(S2Sfx_Back);
             s_view = s_prev_view;
             s_focus = S2Focus_Pill;
+            /* Replay the opening, so a change to it can be seen without
+             * having to relaunch the menu. */
+            s_intro_t = 0.0f;
             return false;
         }
         if (down & HidNpadButton_L) {
@@ -3020,6 +3600,11 @@ bool switch2MenuUpdate(u64 down) {
 
 void switch2HandleTouch(menu_s *menu) {
     if (s_launching_entry)
+        return;
+
+    /* The progress screen is not interactive: only B skips it, and that is
+     * read from the pad. */
+    if (switch2BootVideoBusy())
         return;
 
     HidTouchScreenState touch = {0};

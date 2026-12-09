@@ -5,6 +5,9 @@
 # ounce-devkit, or name another with --build-arg DEVKIT_IMAGE=...
 ARG DEVKIT_IMAGE=ounce-devkit:latest
 FROM ${DEVKIT_IMAGE} AS build
+# The boot video conversion links FFmpeg, which is a dkp-libs package and may not
+# be in the devkit image yet. --needed makes this a no-op when it already is.
+RUN dkp-pacman -S --noconfirm --needed switch-ffmpeg
 COPY . /src
 WORKDIR /src
 RUN make -j"$(nproc)" -f switch2/Makefile
