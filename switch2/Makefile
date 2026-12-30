@@ -24,7 +24,7 @@ endif
 TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/libounce/switch2_rules
 
-APP_VERSION	:=	2.2.1
+APP_VERSION	:=	3.0.0
 APP_TITLE	:=	Homebrew Menu
 APP_AUTHOR	:=	ImDella, ouncebrew, switchbrew
 
@@ -53,6 +53,7 @@ PKG_CONFIG	:=	PKG_CONFIG_DIR= PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= \
 			pkg-config --static
 
 CFLAGS	:=	-g -Wall -O2 -ffunction-sections -fdata-sections \
+			-I$(TOPDIR)/switch2/third_party/libkaihen \
 			$(ARCH) $(DEFINES) `$(PKG_CONFIG) --cflags $(PKGS)`
 
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -DVERSION=\"v$(APP_VERSION)\"

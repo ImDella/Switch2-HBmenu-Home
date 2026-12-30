@@ -27,8 +27,12 @@
 * **Authentic Switch 2 HOME Layout**
   * **1-Row Carousel** with large rounded app tiles, soft elevation shadows, elastic selection pop, and a **360° continuous iridescent focus border** (`256×256` SDF ring).
   * **All Software Grid** (5-column scrollable grid) accessible from the end of the carousel or the bottom pill bar.
-  * **Interactive Bottom Pill Bar** with clean vector/SDF icons for **Netloader**, **Favorites** (quick filter), **All Software**, **Themes**, **Settings**, and **Exit**.
+  * **Interactive Bottom Pill Bar** with clean vector/SDF icons for **Netloader**, **Favorites** (quick filter), **All Software**, **Plugins**, **Themes**, **Settings**, and **Exit**.
   * **Clean Switch 2 HUD**: circular header badge, clock (`HH:MM`), accurate **Wi-Fi / Airplane Mode** detection, horizontal live battery indicator, and Joy-Con P1 footer icon.
+* **kaiHEN 1.0.0 Live Plugin Manager & Hot Reload**
+  * Open the dedicated **Plugins** screen directly from the bottom pill bar to manage plugins in `sdmc:/kaihen/plugins/` (`toolbox.json` display names, `8-Core` multicore badges, and live `Running` / `Stopped` / `Updated` status).
+  * **Start / Restart (`A`)**, **Stop (`X`)**, **Force Stop (`-`)**, and **Refresh (`Y`)** plugins live without rebooting your Switch 2.
+  * **Hot Reload kaiHEN (`L` in Plugins, or Settings → General → Reload kaiHEN)**: restarts kaiHEN and all plugins with a Switch 2 progress modal (no console reboot required). Safely degrades to a clear `"kaiHEN 1.0+ Required"` notice on older kaiHEN versions.
 * **Virtual Groups (Switch 2 Groups / Virtual Folders)**
   * Organize `.nro` homebrew into custom **Virtual Groups** without moving, renaming, or modifying any files on your microSD card.
   * Press **`L`** from anywhere to open the **Groups** view (4-column Switch 2 Group Cards with a **2×2 app icon mosaic**, app counter, and `+ New Group` card) and create/rename groups using the Switch 2 system keyboard (`swkbd`).
@@ -41,7 +45,7 @@
 * **Opening Transitions**
   * Choose how the home screen appears on launch: **Instant** (default), **Staged** (the Switch 2 cascade), **Fade**, **Slide Up**, or **Zoom**. Leaving Settings replays the opening if you changed this option so you can preview it right away.
 * **Full-Screen Switch 2 Sidebar Settings** (`General` / `Appearance` / `Audio` / `Boot Video`)
-  * **General:** Default View (`Carousel` / `All Software` / `Favorites (Carousel)` / `Favorites (Grid)` — applied immediately and persisted across launches), Sort Order (`Favorites First` / `Alphabetical`), **Show Groups on Home** (`Off` / `On`), **Hide Grouped Apps** (`Off` / `On`), **Hide Folders** (`Show` / `Hidden`), Show Author & Version, **Battery Percentage** (`On` / `Off`), **Clock Format** (`24-Hour` / `12-Hour`), Transitions (`Slide & Fade` / `Fade` / `Instant`), and **Reset to Defaults** (with confirmation).
+  * **General:** Default View (`Carousel` / `All Software` / `Favorites (Carousel)` / `Favorites (Grid)` — applied immediately and persisted across launches), Sort Order (`Favorites First` / `Alphabetical`), **Show Groups on Home** (`Off` / `On`), **Hide Grouped Apps** (`Off` / `On`), **Hide Folders** (`Show` / `Hidden`), Show Author & Version, **Battery Percentage** (`On` / `Off`), **Clock Format** (`24-Hour` / `12-Hour`), Transitions (`Slide & Fade` / `Fade` / `Instant`), **Reload kaiHEN**, and **Reset to Defaults** (with confirmation).
   * **Appearance:** Theme (`Auto` / `Basic Light` / `Basic Dark`), **Custom Wallpapers** (`JPG` / `PNG`) with adjustable **Dimming** (`0%–80%`), **Header Logo & Title** (`Show` / `Hidden`), **Opening Transition** (`Instant` / `Staged` / `Fade` / `Slide Up` / `Zoom`), Focus Border Speed (`Slow` / `Normal` / `Fast` / `Static`), **Focus & Accent Color Presets** (`Iridescent`, `Neon Cyan`, `Switch 2 Red`, `Electric Violet`, `Gold`, `Emerald`, `Custom RGB`) + **R/G/B Sliders**, and a **Live Preview Card**.
   * **Audio:** UI Sounds (`On` / `Off`), **Custom `.zip` Sound Packs** (with instant preview & automatic fallback to built-in Switch 2 SFX), **SFX Volume**, **Streaming BGM** (`WAV` / `MP3` / `OGG` + `Random` + `Sound Pack BGM`), **BGM Volume**, and smooth launch fade-out paired with a Switch 2 app launch animation.
   * **Boot Video:** **Boot Video** (`First Opening` / `Always` / `Never`), **Boot Video Clip** (list of videos in `bootvideo/`, plus `Random`), **Clip Audio** (`On` / `Off`), **Clip Volume** (`0%–100%`), and **Preview Clip**.
@@ -60,13 +64,13 @@
 | **D-Pad / Left Stick** | Navigate apps, grid, pill bar, or settings |
 | **Down** *(on carousel / last grid row)* | Move focus to the bottom pill bar |
 | **Up / B** *(on pill bar)* | Return focus to apps |
-| **A** | Launch app / Open folder or group / Apply theme / Select pill item |
-| **B** | Back (exit Settings, Groups, Grid, Favorites filter, Theme Menu, or subfolder) |
-| **X** | Star / Unstar favorite app *(or Rename group in Groups / Home)* |
-| **Y** | Start Netloader (`nxlink`) *(or double-press to Delete group in Groups)* |
-| **L** | Open Virtual Groups view |
+| **A** | Launch app / Open folder or group / Start or Restart plugin / Apply theme / Select pill item |
+| **B** | Back (exit Settings, Plugins, Groups, Grid, Favorites filter, Theme Menu, or subfolder) |
+| **X** | Star / Unstar favorite app *(Rename group in Groups / Stop plugin in Plugins)* |
+| **Y** | Start Netloader (`nxlink`) *(Delete group in Groups / Refresh in Plugins)* |
+| **L** | Open Virtual Groups view *(or Hot Reload kaiHEN in Plugins)* |
 | **R** | Add / remove focused app from Virtual Groups |
-| **- (Minus)** | Open Theme Menu |
+| **- (Minus)** | Open Theme Menu *(or Force Stop plugin in Plugins)* |
 | **ZL / ZR** | Fast page jump |
 | **+ (Plus)** | Exit Homebrew Menu |
 
@@ -171,7 +175,7 @@ This project is an unofficial community modification and is not affiliated with,
 * **Boot Videos & Opening Transitions:** [Bryce4643](https://github.com/Bryce4643) & [ImDella](https://github.com/ImDella)
 * **Switch 2 Port, Toolchain & HEN:** [ounce-hbmenu](https://github.com/ouncebrew/ounce-hbmenu), [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) & [kaiHEN](https://github.com/ouncebrew/kaihen) by [ouncebrew](https://github.com/ouncebrew)
 * **Original `nx-hbmenu`:** [switchbrew](https://github.com/switchbrew/nx-hbmenu) (based on 3DS [new-hbmenu](https://github.com/fincs/new-hbmenu) by fincs)
-* **Libraries:** `nanosvg` (zlib), `dr_mp3` (Public Domain / MIT-0), `libjpeg-turbo`, `libpng`, `libvorbis`, `minizip`, `libconfig`, `freetype2`, `physfs`, `FFmpeg` (LGPL-2.1+ / GPL-2.0+)
+* **Libraries:** `libkaihen` (ISC), `nanosvg` (zlib), `dr_mp3` (Public Domain / MIT-0), `libjpeg-turbo`, `libpng`, `libvorbis`, `minizip`, `libconfig`, `freetype2`, `physfs`, `FFmpeg` (LGPL-2.1+ / GPL-2.0+)
 
 ## License
 

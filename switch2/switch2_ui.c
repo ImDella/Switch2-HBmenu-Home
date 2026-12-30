@@ -22,6 +22,7 @@
 #include "switch2_wallpaper.h"
 #include "switch2_groups.h"
 #include "switch2_bootvideo.h"
+#include "switch2_plugins.h"
 #include "render.h"
 #include "../common/netloader.h"
 
@@ -38,6 +39,7 @@ typedef enum {
     S2View_Grid = 1,
     S2View_Settings = 2,
     S2View_Groups = 3,
+    S2View_Plugins = 4,
 } S2ViewMode;
 
 typedef enum {
@@ -49,10 +51,11 @@ enum {
     PILL_NETLOADER = 0,
     PILL_FAVORITES = 1,
     PILL_ALL_SOFTWARE = 2,
-    PILL_THEMES = 3,
-    PILL_SETTINGS = 4,
-    PILL_EXIT = 5,
-    PILL_COUNT = 6,
+    PILL_PLUGINS = 3,
+    PILL_THEMES = 4,
+    PILL_SETTINGS = 5,
+    PILL_EXIT = 6,
+    PILL_COUNT = 7,
 };
 
 typedef enum {
@@ -75,6 +78,7 @@ enum {
     SET_BATTERY_PCT,
     SET_CLOCK_FORMAT,
     SET_TRANSITIONS,
+    SET_RELOAD_KAIHEN,
     SET_RESET_DEFAULTS,
     /* Appearance */
     SET_THEME,
@@ -278,7 +282,7 @@ static void introTileBox(float x, float y, float size, const IntroTile *t,
 #define PICKER_ROW_H     48.0f
 #define PICKER_MAX_ROWS  6
 
-#define PILL_W           540.0f
+#define PILL_W           620.0f
 #define PILL_H           86.0f
 #define PILL_X           ((SCREEN_W - PILL_W) * 0.5f)
 #define PILL_Y           516.0f
@@ -293,6 +297,12 @@ static S2FocusZone s_focus = S2Focus_Apps;
 static int s_pill_idx = 0;
 static bool s_favorites_only = false;
 static bool s_exit_requested = false;
+
+/* Plugins UI state (kaiHEN 1.0.0) */
+static int s_plugins_sel = 0;
+static int s_plugins_scroll = 0;
+static float s_plugins_back_x0 = 980.0f;
+static float s_plugins_back_x1 = 1130.0f;
 
 /* Virtual Groups state (#3) */
 static int s_active_group = -1;
@@ -730,6 +740,7 @@ void switch2UiInit(ThemePreset system_preset) {
 }
 
 void switch2UiExit(void) {
+    switch2PluginsExit();
     switch2BootVideoEnd();
     switch2GroupsClearCache();
     switch2WallpaperUnload();
@@ -980,6 +991,19 @@ static void openSettingsView(void) {
     s_opening_changed = false;
 }
 
+static void openPluginsView(void) {
+    if (menuIsThemeMenuActive()) {
+        launchMenuBackTask();
+        s_sel = 0;
+        s_scroll_x = 0.0f;
+    }
+    s_prev_view = (s_view == S2View_Grid || s_view == S2View_Groups) ? s_view : S2View_Carousel;
+    s_view = S2View_Plugins;
+    s_plugins_sel = 0;
+    s_plugins_scroll = 0;
+    switch2PluginsOpen();
+}
+
 static void triggerPillAction(int idx) {
     menu_s *menu = menuGetCurrent();
     switch (idx) {
@@ -1019,6 +1043,10 @@ static void triggerPillAction(int idx) {
             s_focus = S2Focus_Apps;
             triggerTransition();
         }
+        break;
+    case PILL_PLUGINS:
+        switch2SfxPlay(S2Sfx_Confirm);
+        openPluginsView();
         break;
     case PILL_THEMES:
         switch2SfxPlay(S2Sfx_Confirm);
@@ -1901,6 +1929,14 @@ static void drawPillIconSymbol(int idx, float cx, float cy, float scale, uint32_
         renderRoundedRectF(cx + gap * 0.5f, cy + gap * 0.5f, sq, sq, 2.4f * s, fg);
         break;
     }
+    case PILL_PLUGINS: {
+        /* Crisp Switch 2 plugin/puzzle module icon (two interlocking blocks + pin) */
+        renderRoundedRectF(cx - 10.0f * s, cy - 8.5f * s, 20.0f * s, 17.0f * s, 4.0f * s, fg);
+        renderCircleF(cx, cy - 9.0f * s, 4.2f * s, fg);
+        renderCircleF(cx + 10.2f * s, cy, 4.2f * s, fg);
+        renderCircleF(cx - 10.0f * s, cy, 3.6f * s, hole_bg);
+        break;
+    }
     case PILL_THEMES:
         renderRoundedRectF(cx - 11.5f * s, cy - 9.0f * s, 16.0f * s, 12.5f * s, 3.2f * s, fg);
         renderRoundedRectF(cx - 4.0f * s, cy - 2.0f * s, 16.0f * s, 12.5f * s, 3.2f * s,
@@ -1935,12 +1971,13 @@ static void drawBottomPillBar(void) {
         makeRGBA(42, 206, 232, 255),
         makeRGBA(248, 178, 38, 255),
         makeRGBA(238, 66, 74, 255),
+        makeRGBA(46, 212, 138, 255),
         makeRGBA(146, 114, 255, 255),
         dark ? makeRGBA(212, 214, 222, 255) : makeRGBA(82, 86, 96, 255),
         dark ? makeRGBA(212, 214, 222, 255) : makeRGBA(82, 86, 96, 255),
     };
     static const char *kPillLabels[PILL_COUNT] = {
-        "Netloader", "Favorites", "All Software", "Themes", "Settings", "Exit",
+        "Netloader", "Favorites", "All Software", "Plugins", "Themes", "Settings", "Exit",
     };
 
     uint32_t rc1 = 0, rc2 = 0;
@@ -2114,6 +2151,7 @@ static int getCategoryItems(S2SettingsCat cat, int *out_ids) {
         out_ids[n++] = SET_BATTERY_PCT;
         out_ids[n++] = SET_CLOCK_FORMAT;
         out_ids[n++] = SET_TRANSITIONS;
+        out_ids[n++] = SET_RELOAD_KAIHEN;
         out_ids[n++] = SET_RESET_DEFAULTS;
     } else if (cat == S2Cat_Appearance) {
         out_ids[n++] = SET_THEME;
@@ -2155,6 +2193,7 @@ static const char *settingLabel(int id) {
     case SET_BATTERY_PCT:        return "Battery Percentage";
     case SET_CLOCK_FORMAT:       return "Clock Format";
     case SET_TRANSITIONS:        return "Transitions";
+    case SET_RELOAD_KAIHEN:      return "Reload kaiHEN";
     case SET_RESET_DEFAULTS:     return "Reset to Defaults";
     case SET_THEME:              return "Theme";
     case SET_WALLPAPER:          return "Wallpaper";
@@ -2236,6 +2275,9 @@ static void formatSettingValue(int id, char *buf, size_t sz) {
     case SET_BOOT_VIDEO_PREVIEW:
         snprintf(buf, sz, "%s",
                  switch2BootVideoClipCount() > 0 ? "Press A to play" : "Drop a video in bootvideo/");
+        break;
+    case SET_RELOAD_KAIHEN:
+        snprintf(buf, sz, "Press A to reload");
         break;
     case SET_RESET_DEFAULTS:
         snprintf(buf, sz, "%s", s_reset_armed ? "Press A again to confirm" : "Reset");
@@ -2438,6 +2480,11 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
         if (!is_a_press) return;
         if (!switch2BootVideoPreview(s_cfg.boot_video_clip))
             switch2SfxPlay(S2Sfx_Back);
+        return;
+    case SET_RELOAD_KAIHEN:
+        if (!is_a_press) return;
+        switch2SfxPlay(S2Sfx_Confirm);
+        switch2ReloadAsk();
         return;
     case SET_RESET_DEFAULTS:
         if (!is_a_press) return;
@@ -2838,7 +2885,7 @@ static void drawSettingsView(void) {
         DrawText(interuiregular14, 68, 456, muted, "MP4 / MKV / MOV / WEBM");
     }
 
-    DrawText(interuiregular14, 68, 550, muted, "Switch 2 HOME UI v2.2.1");
+    DrawText(interuiregular14, 68, 550, muted, "Switch 2 HOME UI v3.0.0");
     DrawText(interuiregular14, 68, 572, muted, "by ImDella");
     DrawText(interuiregular14, 68, 594, muted, "Base: ouncebrew / switchbrew");
     DrawText(interuiregular14, 68, 616, muted, "Saved automatically to SD");
@@ -2879,7 +2926,7 @@ static void drawSettingsView(void) {
         char rawVal[160];
         formatSettingValue(id, rawVal, sizeof(rawVal));
         char valBuf[192];
-        if (focused && id != SET_RESET_DEFAULTS && id != SET_BOOT_VIDEO_PREVIEW)
+        if (focused && id != SET_RESET_DEFAULTS && id != SET_BOOT_VIDEO_PREVIEW && id != SET_RELOAD_KAIHEN)
             snprintf(valBuf, sizeof(valBuf), "\u25C2  %s  \u25B8", rawVal);
         else
             snprintf(valBuf, sizeof(valBuf), "%s", rawVal);
@@ -2930,6 +2977,385 @@ static void drawSettingsView(void) {
     DRAW_SET_PROMPT(themeCurrent.buttonAText, "Change");
     DRAW_SET_PROMPT(themeCurrent.buttonBText, "Back");
     #undef DRAW_SET_PROMPT
+}
+
+#define MODAL_W 620.0f
+#define MODAL_H 256.0f
+#define MODAL_X ((SCREEN_W - MODAL_W) * 0.5f)
+#define MODAL_Y ((SCREEN_H - MODAL_H) * 0.5f)
+
+/* Word-wraps text cleanly across up to max_lines within max_w logical pixels. */
+static void drawTextWrapped(u32 font, uint32_t x, uint32_t y, color_t col,
+                            const char *text, uint32_t max_w, uint32_t line_h, int max_lines) {
+    if (!text || !text[0] || max_lines <= 0 || max_w == 0)
+        return;
+
+    const char *p = text;
+    for (int line = 0; line < max_lines && *p; line++) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+
+        if (line == max_lines - 1) {
+            DrawTextTruncate(font, x, y + (uint32_t)line * line_h, col, p, max_w, "...");
+            break;
+        }
+
+        /* Find the longest prefix of p that fits within max_w */
+        size_t len = strlen(p);
+        size_t best_len = 0;
+        size_t last_space = 0;
+        char buf[256];
+
+        for (size_t i = 1; i <= len && i < sizeof(buf) - 1; i++) {
+            if (p[i - 1] == '\n') {
+                best_len = i - 1;
+                last_space = i - 1;
+                break;
+            }
+            buf[i - 1] = p[i - 1];
+            buf[i] = '\0';
+            uint32_t tw = 0, th = 0;
+            GetTextDimensions(font, buf, &tw, &th);
+            if (tw > max_w)
+                break;
+            best_len = i;
+            if (p[i - 1] == ' ')
+                last_space = i - 1;
+        }
+
+        size_t emit_len = best_len;
+        size_t advance = best_len;
+        if (best_len < len) {
+            if (p[best_len] == '\n') {
+                emit_len = best_len;
+                advance = best_len + 1;
+            } else if (last_space > 0 && p[best_len] != ' ') {
+                emit_len = last_space;
+                advance = last_space + 1;
+            } else if (emit_len == 0) {
+                emit_len = 1;
+                advance = 1;
+            }
+        }
+
+        if (emit_len >= sizeof(buf)) emit_len = sizeof(buf) - 1;
+        memcpy(buf, p, emit_len);
+        buf[emit_len] = '\0';
+        DrawText(font, x, y + (uint32_t)line * line_h, col, buf);
+        p += advance;
+    }
+}
+
+static void drawPluginsView(void) {
+    bool dark = isDarkTheme();
+    color_t txt = themeCurrent.textColor;
+    color_t muted = makeColorMuted(txt, dark ? 160 : 150);
+    color_t accent = getAccentColor(dark);
+    uint32_t sep_col = dark ? makeRGBA(62, 64, 72, 220) : makeRGBA(212, 215, 222, 220);
+
+    if (switch2WallpaperIsLoaded()) {
+        uint32_t veil = (themeCurrent.backgroundColor.abgr & 0x00ffffffu) | ((uint32_t)(dark ? 195 : 210) << 24);
+        renderRectF(0.0f, 0.0f, SCREEN_W, SCREEN_H, veil);
+    }
+
+    const float bar_cy = 50.0f;
+    uint32_t icon_col = makeRGBA(46, 212, 138, 255);
+    uint32_t bg_cut = themeCurrent.backgroundColor.abgr | 0xff000000u;
+    drawPillIconSymbol(PILL_PLUGINS, 74.0f, bar_cy, 1.0f, icon_col, bg_cut);
+    DrawText(interuimedium20, 108, (uint32_t)(bar_cy + fontBaselineOffset(interuimedium20)), txt, "Plugins");
+
+    /* Connection status badge in header */
+    bool connected = switch2PluginsConnected();
+    const char *conn_lbl = connected ? "kaiHEN 1.0" : "kaiHEN 1.0+ Required";
+    uint32_t conn_bg = connected ? makeRGBA(34, 178, 118, 255) : makeRGBA(225, 56, 72, 255);
+    uint32_t cw0 = 0, ch0 = 0;
+    GetTextDimensions(interuiregular14, conn_lbl, &cw0, &ch0);
+    float pill_w = (float)cw0 + 22.0f;
+    renderRoundedRectF(214.0f, bar_cy - 13.0f, pill_w, 26.0f, 13.0f, conn_bg);
+    DrawText(interuiregular14, 225, (uint32_t)(bar_cy + fontBaselineOffset(interuiregular14)),
+             MakeColor(255, 255, 255, 255), conn_lbl);
+
+    /* Right status: Clock + [Pct%] + Battery */
+    float right_x = 1232.0f;
+    uint32_t batteryCharge = 100;
+    bool isCharging = false;
+    if (powerGetDetails(&batteryCharge, &isCharging)) {
+        if (batteryCharge > 100) batteryCharge = 100;
+        right_x -= 40.0f;
+        drawHorizontalBattery(right_x, bar_cy - 9.5f, batteryCharge, isCharging, txt, dark);
+        if (s_cfg.show_battery_pct) {
+            char pctStr[16];
+            snprintf(pctStr, sizeof(pctStr), "%u%%", (unsigned)batteryCharge);
+            uint32_t bw = 0, bh = 0;
+            GetTextDimensions(interuiregular18, pctStr, &bw, &bh);
+            right_x -= ((float)bw + 10.0f);
+            DrawText(interuiregular18, (uint32_t)right_x, (uint32_t)(bar_cy + fontBaselineOffset(interuiregular18)), txt, pctStr);
+            right_x -= 18.0f;
+        } else {
+            right_x -= 22.0f;
+        }
+    }
+    char timeStr[24];
+    formatClockString(timeStr, sizeof(timeStr));
+    uint32_t tw = 0, th = 0;
+    GetTextDimensions(interuimedium20, timeStr, &tw, &th);
+    right_x -= (float)tw;
+    DrawText(interuimedium20, (uint32_t)right_x, (uint32_t)(bar_cy + fontBaselineOffset(interuimedium20)), txt, timeStr);
+
+    /* Dividers */
+    renderRectF(42.0f, 92.0f, SCREEN_W - 84.0f, 1.0f, sep_col);
+    renderRectF(344.0f, 114.0f, 1.0f, 514.0f, sep_col);
+
+    /* Left Sidebar Summary & Action Status */
+    int total = switch2PluginsCount();
+    int running = switch2PluginsRunningCount();
+    char stat1[64], stat2[64];
+    snprintf(stat1, sizeof(stat1), "Installed: %d", total);
+    snprintf(stat2, sizeof(stat2), "Running: %d", running);
+    DrawText(interuimedium20, 64, 152, txt, "kaiHEN Plugins");
+    DrawText(interuiregular18, 64, 192, muted, stat1);
+    DrawText(interuiregular18, 64, 222, running > 0 ? MakeColor(52, 212, 138, 255) : muted, stat2);
+
+    DrawText(interuiregular14, 64, 272, muted, "Plugin folder:");
+    DrawText(interuiregular14, 64, 294, accent, "sdmc:/kaihen/plugins/");
+
+    /* Live action / status card in sidebar (up to 4 wrapped lines so error codes never clip) */
+    const char *msg = switch2PluginsMessage();
+    if (msg && msg[0]) {
+        uint32_t box_bg = dark ? makeRGBA(44, 46, 56, 245) : makeRGBA(244, 246, 252, 250);
+        renderRoundedRectF(56.0f, 324.0f, 264.0f, 136.0f, 12.0f, box_bg);
+        DrawText(interuiregular14, 70, 350, accent, switch2PluginsBusy() ? "Working..." : "Status");
+        drawTextWrapped(interuiregular14, 70, 376, txt, msg, 236, 20, 4);
+    }
+
+    /* Quick Reload kaiHEN button card in lower-left sidebar (touch-friendly) */
+    uint32_t rbtn_bg = dark ? makeRGBA(48, 50, 60, 245) : makeRGBA(242, 245, 250, 250);
+    renderRoundedRectF(56.0f, 480.0f, 264.0f, 48.0f, 10.0f, rbtn_bg);
+    renderRoundedRectF(66.0f, 492.0f, 4.0f, 24.0f, 2.0f, makeRGBA(238, 86, 74, 255));
+    DrawText(interuiregular18, 82, 511, connected ? txt : muted, "L  Reload kaiHEN");
+
+    DrawText(interuiregular14, 64, 572, muted, "Switch 2 HOME UI v3.0.0");
+    DrawText(interuiregular14, 64, 594, muted, "Hot reload & live control");
+    DrawText(interuiregular14, 64, 616, muted, "Powered by kaiHEN 1.0");
+
+    /* Right Plugins List */
+    if (!connected && total == 0) {
+        const char *err = switch2PluginsConnectError();
+        if (!err || !err[0]) err = "Requires kaiHEN 1.0+ (sdmc:/kaihen/plugins/).";
+        drawTextWrapped(interuiregular18, (uint32_t)(SETTINGS_LIST_X + 20.0f), 312, txt,
+                        err, (uint32_t)(SETTINGS_LIST_W - 40.0f), 26, 2);
+        DrawText(interuiregular14, (uint32_t)(SETTINGS_LIST_X + 20.0f), 374, muted,
+                 "Update to kaiHEN 1.0.0+ to start, stop, and hot-reload plugins live.");
+    } else if (total == 0) {
+        DrawText(interuiregular18, (uint32_t)(SETTINGS_LIST_X + 20.0f), 320, txt,
+                 "No plugins found in sdmc:/kaihen/plugins/");
+        DrawText(interuiregular14, (uint32_t)(SETTINGS_LIST_X + 20.0f), 354, muted,
+                 "Place each plugin's .nso and toolbox.json in sdmc:/kaihen/plugins/<name>/.");
+    } else {
+        if (s_plugins_sel >= total) s_plugins_sel = total - 1;
+        if (s_plugins_sel < 0) s_plugins_sel = 0;
+        if (s_plugins_sel < s_plugins_scroll) s_plugins_scroll = s_plugins_sel;
+        if (s_plugins_sel >= s_plugins_scroll + SETTINGS_MAX_ROWS)
+            s_plugins_scroll = s_plugins_sel - SETTINGS_MAX_ROWS + 1;
+        if (s_plugins_scroll < 0) s_plugins_scroll = 0;
+
+        int vis = total - s_plugins_scroll;
+        if (vis > SETTINGS_MAX_ROWS) vis = SETTINGS_MAX_ROWS;
+
+        float y_off = transSlideOffset();
+        for (int row = 0; row < vis; row++) {
+            int idx = s_plugins_scroll + row;
+            const S2PluginInfo *p = switch2PluginsGet(idx);
+            if (!p) continue;
+
+            float ry = SETTINGS_LIST_Y + (float)row * SETTINGS_ROW_H + y_off;
+            float rcy = ry + SETTINGS_ROW_H * 0.5f;
+            bool focused = (idx == s_plugins_sel);
+
+            if (row > 0)
+                renderRectF(SETTINGS_LIST_X + 12.0f, ry, SETTINGS_LIST_W - 24.0f, 1.0f, sep_col);
+
+            if (focused) {
+                uint32_t row_bg = dark ? makeRGBA(44, 46, 54, 245) : makeRGBA(255, 255, 255, 250);
+                renderRoundedRectF(SETTINGS_LIST_X, ry + 4.0f, SETTINGS_LIST_W, SETTINGS_ROW_H - 8.0f, 12.0f, row_bg);
+                renderRoundedRectF(SETTINGS_LIST_X + 10.0f, ry + 16.0f, 4.5f, SETTINGS_ROW_H - 32.0f, 2.25f, accent.abgr | 0xff000000u);
+            }
+
+            /* Title + optional folder id / multicore tag */
+            char labelBuf[160];
+            if (p->multicore && strcmp(p->title, p->id) != 0)
+                snprintf(labelBuf, sizeof(labelBuf), "%s  (%s · 8-Core)", p->title, p->id);
+            else if (p->multicore)
+                snprintf(labelBuf, sizeof(labelBuf), "%s  (8-Core)", p->title);
+            else if (strcmp(p->title, p->id) != 0)
+                snprintf(labelBuf, sizeof(labelBuf), "%s  (%s)", p->title, p->id);
+            else
+                snprintf(labelBuf, sizeof(labelBuf), "%s", p->title);
+
+            DrawTextTruncate(interuiregular18, (uint32_t)(SETTINGS_LIST_X + 28.0f),
+                             (uint32_t)(rcy + fontBaselineOffset(interuiregular18)),
+                             focused ? txt : makeColorMuted(txt, dark ? 220 : 210),
+                             labelBuf, 540, "...");
+
+            /* Colored status badge pill on right */
+            const char *st_txt = connected ? switch2PluginsStateText(p) : "On SD";
+            uint32_t badge_bg;
+            color_t badge_fg = MakeColor(255, 255, 255, 255);
+            if (!connected) {
+                badge_bg = dark ? makeRGBA(72, 74, 84, 255) : makeRGBA(205, 210, 220, 255);
+                badge_fg = txt;
+            } else if (p->state == S2PluginState_Running) {
+                badge_bg = p->changed ? makeRGBA(236, 162, 24, 255) : makeRGBA(34, 178, 118, 255);
+            } else if (p->state == S2PluginState_Closing) {
+                badge_bg = makeRGBA(236, 128, 36, 255);
+            } else {
+                badge_bg = dark ? makeRGBA(68, 70, 80, 255) : makeRGBA(210, 214, 224, 255);
+                badge_fg = dark ? MakeColor(210, 214, 222, 255) : MakeColor(62, 66, 74, 255);
+            }
+
+            uint32_t sw = 0, sh = 0;
+            GetTextDimensions(interuiregular14, st_txt, &sw, &sh);
+            float bw = (float)sw + 22.0f;
+            float bx = SETTINGS_LIST_X + SETTINGS_LIST_W - 24.0f - bw;
+            renderRoundedRectF(bx, rcy - 13.0f, bw, 26.0f, 13.0f, badge_bg);
+            DrawText(interuiregular14, (uint32_t)(bx + 11.0f),
+                     (uint32_t)(rcy + fontBaselineOffset(interuiregular14)), badge_fg, st_txt);
+        }
+
+        if (!connected) {
+            const char *err = switch2PluginsConnectError();
+            if (err && err[0]) {
+                DrawTextTruncate(interuiregular14, (uint32_t)(SETTINGS_LIST_X + 20.0f), 622,
+                                 MakeColor(245, 92, 96, 255), err, (uint32_t)(SETTINGS_LIST_W - 40.0f), "...");
+            }
+        }
+    }
+
+    /* Footer bar */
+    renderRectF(42.0f, 644.0f, SCREEN_W - 84.0f, 1.0f, sep_col);
+    DrawText(interuiregular14, 64, 680, muted, "L  Reload kaiHEN");
+
+    float rx = 1232.0f;
+    const uint32_t y_txt = 682;
+    #define DRAW_PLG_PROMPT(glyph, label) do { \
+        uint32_t lw_ = 0, lh_ = 0, gw_ = 0, gh_ = 0; \
+        GetTextDimensions(interuiregular18, (label), &lw_, &lh_); \
+        GetTextDimensions(interuiregular18, (glyph), &gw_, &gh_); \
+        rx -= (float)lw_; \
+        DrawText(interuiregular18, (uint32_t)rx, y_txt, txt, (label)); \
+        rx -= ((float)gw_ + 6.0f); \
+        DrawText(interuiregular18, (uint32_t)rx, y_txt, txt, (glyph)); \
+        rx -= 24.0f; \
+    } while (0)
+
+    if (connected && total > 0 && s_plugins_sel < total) {
+        const S2PluginInfo *cur = switch2PluginsGet(s_plugins_sel);
+        bool stopped = (!cur || cur->state == S2PluginState_Stopped);
+        DRAW_PLG_PROMPT(themeCurrent.buttonAText, stopped ? "Start" : "Restart");
+        if (!stopped) {
+            DRAW_PLG_PROMPT(themeCurrent.buttonXText, "Stop");
+            DRAW_PLG_PROMPT(themeCurrent.buttonMText, "Force Stop");
+        }
+    }
+    DRAW_PLG_PROMPT(themeCurrent.buttonYText, "Refresh");
+    s_plugins_back_x1 = rx + 12.0f;
+    DRAW_PLG_PROMPT(themeCurrent.buttonBText, "Back");
+    s_plugins_back_x0 = rx + 12.0f;
+    #undef DRAW_PLG_PROMPT
+}
+
+static void drawPluginsModalOverlay(void) {
+    S2ReloadState rstate = switch2ReloadState();
+    S2ForcePrompt fprompt = switch2PluginsForcePrompt();
+    if (rstate == S2Reload_Idle && fprompt == S2ForcePrompt_None)
+        return;
+
+    bool dark = isDarkTheme();
+    color_t txt = themeCurrent.textColor;
+    color_t muted = makeColorMuted(txt, dark ? 170 : 155);
+    color_t accent = getAccentColor(dark);
+    uint32_t sep_col = dark ? makeRGBA(62, 64, 72, 220) : makeRGBA(212, 215, 222, 220);
+
+    renderRectF(0.0f, 0.0f, SCREEN_W, SCREEN_H, makeRGBA(0, 0, 0, 165));
+
+    uint32_t modal_bg = dark ? makeRGBA(34, 36, 44, 252) : makeRGBA(248, 250, 254, 252);
+    renderSoftShadowF(MODAL_X, MODAL_Y + 8.0f, MODAL_W, MODAL_H, 18.0f, 22.0f, 130);
+    renderRoundedRectF(MODAL_X, MODAL_Y, MODAL_W, MODAL_H, 18.0f, modal_bg);
+
+    const char *title = "";
+    const char *body = "";
+    bool show_progress = false;
+    float progress = 0.0f;
+    const char *btn_left = NULL;
+    const char *btn_right = NULL;
+    uint32_t btn_right_bg = accent.abgr | 0xff000000u;
+
+    if (rstate != S2Reload_Idle) {
+        body = switch2ReloadText();
+        if (rstate == S2Reload_Confirm) {
+            title = "Reload kaiHEN?";
+            btn_left = "B  Cancel";
+            btn_right = "A  Reload";
+            btn_right_bg = makeRGBA(230, 58, 72, 255);
+        } else if (rstate == S2Reload_Running) {
+            title = "Reloading kaiHEN...";
+            show_progress = true;
+            progress = switch2ReloadProgress();
+        } else if (rstate == S2Reload_Done) {
+            title = "kaiHEN Reloaded";
+            btn_right = "A  Close";
+        } else {
+            title = "Reload Failed";
+            btn_right = "A  OK";
+        }
+    } else {
+        title = (fprompt == S2ForcePrompt_Restart) ? "Force Restart Plugin?" : "Force Stop Plugin?";
+        body = switch2PluginsForcePromptText();
+        btn_left = "B  Cancel";
+        btn_right = (fprompt == S2ForcePrompt_Restart) ? "A  Force Restart" : "A  Force Stop";
+        btn_right_bg = makeRGBA(230, 58, 72, 255);
+    }
+
+    DrawText(interuimedium20, (uint32_t)(MODAL_X + 32.0f), (uint32_t)(MODAL_Y + 46.0f), txt, title);
+    renderRectF(MODAL_X + 24.0f, MODAL_Y + 66.0f, MODAL_W - 48.0f, 1.0f, sep_col);
+    drawTextWrapped(interuiregular18, (uint32_t)(MODAL_X + 32.0f), (uint32_t)(MODAL_Y + 104.0f),
+                    muted, body, (uint32_t)(MODAL_W - 64.0f), 26, 2);
+
+    if (show_progress) {
+        float bx = MODAL_X + 32.0f;
+        float by = MODAL_Y + 158.0f;
+        float bw = MODAL_W - 64.0f;
+        float bh = 14.0f;
+        if (progress < 0.02f) progress = 0.02f;
+        if (progress > 1.0f) progress = 1.0f;
+        renderRoundedRectF(bx, by, bw, bh, 7.0f, sep_col);
+        renderRoundedRectF(bx, by, bw * progress, bh, 7.0f, accent.abgr | 0xff000000u);
+        DrawText(interuiregular14, (uint32_t)bx, (uint32_t)(by + 38.0f), muted,
+                 "Please wait. HOME button and sleep are temporarily locked.");
+    } else {
+        float btn_y = MODAL_Y + MODAL_H - 68.0f;
+        float btn_h = 44.0f;
+        if (btn_left) {
+            float lx = MODAL_X + 32.0f;
+            float lw = 264.0f;
+            uint32_t lbg = dark ? makeRGBA(52, 54, 64, 255) : makeRGBA(226, 230, 238, 255);
+            renderRoundedRectF(lx, btn_y, lw, btn_h, 10.0f, lbg);
+            uint32_t tw = 0, th = 0;
+            GetTextDimensions(interuiregular18, btn_left, &tw, &th);
+            DrawText(interuiregular18, (uint32_t)(lx + (lw - (float)tw) * 0.5f),
+                     (uint32_t)(btn_y + btn_h * 0.5f + fontBaselineOffset(interuiregular18)), txt, btn_left);
+        }
+        if (btn_right) {
+            float rw = btn_left ? 264.0f : (MODAL_W - 64.0f);
+            float rx = btn_left ? (MODAL_X + MODAL_W - 32.0f - rw) : (MODAL_X + 32.0f);
+            renderRoundedRectF(rx, btn_y, rw, btn_h, 10.0f, btn_right_bg);
+            uint32_t tw = 0, th = 0;
+            GetTextDimensions(interuiregular18, btn_right, &tw, &th);
+            DrawText(interuiregular18, (uint32_t)(rx + (rw - (float)tw) * 0.5f),
+                     (uint32_t)(btn_y + btn_h * 0.5f + fontBaselineOffset(interuiregular18)),
+                     MakeColor(255, 255, 255, 255), btn_right);
+        }
+    }
 }
 
 static void updateAnimations(void) {
@@ -3043,8 +3469,18 @@ void switch2MenuDraw(void) {
     }
     renderSetAlphaScale(1.0f);
 
+    if (s_view == S2View_Plugins || switch2ReloadIsActive() || switch2PluginsBusy())
+        switch2PluginsUpdate();
+
     if (s_view == S2View_Settings) {
         drawSettingsView();
+        drawPluginsModalOverlay();
+        drawTransitionVeil();
+        return;
+    }
+    if (s_view == S2View_Plugins) {
+        drawPluginsView();
+        drawPluginsModalOverlay();
         drawTransitionVeil();
         return;
     }
@@ -3088,6 +3524,98 @@ bool switch2MenuUpdate(u64 down) {
     if (s_exit_requested) {
         s_exit_requested = false;
         return true;
+    }
+
+    /* kaiHEN Hot Reload modal owns all input while active */
+    S2ReloadState rstate = switch2ReloadState();
+    if (rstate != S2Reload_Idle) {
+        if (rstate == S2Reload_Confirm) {
+            if (down & HidNpadButton_A) {
+                switch2SfxPlay(S2Sfx_Confirm);
+                switch2ReloadConfirm();
+            } else if (down & HidNpadButton_B) {
+                switch2SfxPlay(S2Sfx_Back);
+                switch2ReloadCancel();
+            }
+        } else if (rstate == S2Reload_Failed) {
+            if (down & (HidNpadButton_A | HidNpadButton_B)) {
+                switch2SfxPlay(S2Sfx_Back);
+                switch2ReloadDismiss();
+            }
+        } else if (rstate == S2Reload_Done) {
+            if (down & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus))
+                return true;
+        }
+        return false;
+    }
+
+    /* Force Stop / Force Restart plugin confirmation modal */
+    if (switch2PluginsForcePrompt() != S2ForcePrompt_None) {
+        if (down & HidNpadButton_A) {
+            switch2SfxPlay(S2Sfx_Confirm);
+            switch2PluginsForceConfirm();
+        } else if (down & HidNpadButton_B) {
+            switch2SfxPlay(S2Sfx_Back);
+            switch2PluginsForceCancel();
+        }
+        return false;
+    }
+
+    /* Full-screen Switch 2 Plugins view navigation */
+    if (s_view == S2View_Plugins) {
+        if (down & HidNpadButton_Plus)
+            return true;
+        if (down & HidNpadButton_B) {
+            switch2SfxPlay(S2Sfx_Back);
+            s_view = s_prev_view;
+            s_focus = S2Focus_Pill;
+            return false;
+        }
+        if (down & HidNpadButton_L) {
+            if (!switch2PluginsBusy()) {
+                switch2SfxPlay(S2Sfx_Confirm);
+                switch2ReloadAsk();
+            }
+            return false;
+        }
+        if (down & HidNpadButton_Y) {
+            if (!switch2PluginsBusy()) {
+                switch2SfxPlay(S2Sfx_Pill);
+                switch2PluginsRefresh();
+            }
+            return false;
+        }
+        int total = switch2PluginsCount();
+        if (total > 0) {
+            if (s_plugins_sel >= total) s_plugins_sel = total - 1;
+            if (down & HidNpadButton_AnyUp) {
+                if (s_plugins_sel > 0) {
+                    s_plugins_sel--;
+                    switch2SfxPlay(S2Sfx_Pill);
+                }
+            } else if (down & HidNpadButton_AnyDown) {
+                if (s_plugins_sel < total - 1) {
+                    s_plugins_sel++;
+                    switch2SfxPlay(S2Sfx_Pill);
+                }
+            } else if (down & HidNpadButton_A) {
+                if (switch2PluginsConnected() && !switch2PluginsBusy()) {
+                    switch2SfxPlay(S2Sfx_Confirm);
+                    switch2PluginsActivate(s_plugins_sel);
+                }
+            } else if (down & HidNpadButton_X) {
+                if (switch2PluginsConnected() && !switch2PluginsBusy()) {
+                    switch2SfxPlay(S2Sfx_Back);
+                    switch2PluginsStop(s_plugins_sel);
+                }
+            } else if (down & HidNpadButton_Minus) {
+                if (switch2PluginsConnected() && !switch2PluginsBusy()) {
+                    switch2SfxPlay(S2Sfx_Pill);
+                    switch2PluginsForceStop(s_plugins_sel);
+                }
+            }
+        }
+        return false;
     }
 
     /* Full-screen Switch 2 Sidebar Settings navigation */
@@ -3582,6 +4110,89 @@ void switch2HandleTouch(menu_s *menu) {
 
         if (!was_tap || menuIsNetloaderActive())
             return;
+
+        /* kaiHEN Reload & Force Stop modal tap handling */
+        S2ReloadState rstate = switch2ReloadState();
+        if (rstate != S2Reload_Idle) {
+            float btn_y = MODAL_Y + MODAL_H - 68.0f;
+            if (rstate == S2Reload_Confirm && y1 >= (int)btn_y && y1 <= (int)(btn_y + 44.0f)) {
+                if (x1 >= (int)(MODAL_X + 32.0f) && x1 <= (int)(MODAL_X + 296.0f)) {
+                    switch2SfxPlay(S2Sfx_Back);
+                    switch2ReloadCancel();
+                } else if (x1 >= (int)(MODAL_X + MODAL_W - 296.0f) && x1 <= (int)(MODAL_X + MODAL_W - 32.0f)) {
+                    switch2SfxPlay(S2Sfx_Confirm);
+                    switch2ReloadConfirm();
+                }
+            } else if (rstate == S2Reload_Failed &&
+                       y1 >= (int)btn_y && y1 <= (int)(btn_y + 44.0f) &&
+                       x1 >= (int)(MODAL_X + 32.0f) && x1 <= (int)(MODAL_X + MODAL_W - 32.0f)) {
+                switch2SfxPlay(S2Sfx_Back);
+                switch2ReloadDismiss();
+            } else if (rstate == S2Reload_Done &&
+                       y1 >= (int)btn_y && y1 <= (int)(btn_y + 44.0f) &&
+                       x1 >= (int)(MODAL_X + 32.0f) && x1 <= (int)(MODAL_X + MODAL_W - 32.0f)) {
+                s_exit_requested = true;
+            }
+            return;
+        }
+        if (switch2PluginsForcePrompt() != S2ForcePrompt_None) {
+            float btn_y = MODAL_Y + MODAL_H - 68.0f;
+            if (y1 >= (int)btn_y && y1 <= (int)(btn_y + 44.0f)) {
+                if (x1 >= (int)(MODAL_X + 32.0f) && x1 <= (int)(MODAL_X + 296.0f)) {
+                    switch2SfxPlay(S2Sfx_Back);
+                    switch2PluginsForceCancel();
+                } else if (x1 >= (int)(MODAL_X + MODAL_W - 296.0f) && x1 <= (int)(MODAL_X + MODAL_W - 32.0f)) {
+                    switch2SfxPlay(S2Sfx_Confirm);
+                    switch2PluginsForceConfirm();
+                }
+            }
+            return;
+        }
+
+        /* Plugins view tap handling */
+        if (s_view == S2View_Plugins) {
+            /* Sidebar "L Reload kaiHEN" button */
+            if (x1 >= 56 && x1 <= 320 && y1 >= 480 && y1 <= 528) {
+                switch2SfxPlay(S2Sfx_Confirm);
+                switch2ReloadAsk();
+                return;
+            }
+            /* Header / footer Back (exact drawn hitbox) */
+            if ((x1 < 344 && y1 < 92) ||
+                (y1 >= 644 && x1 >= (int)s_plugins_back_x0 && x1 <= (int)s_plugins_back_x1)) {
+                switch2SfxPlay(S2Sfx_Back);
+                s_view = s_prev_view;
+                s_focus = S2Focus_Pill;
+                return;
+            }
+            /* Footer left "L Reload kaiHEN" */
+            if (y1 >= 644 && x1 < 260) {
+                switch2SfxPlay(S2Sfx_Confirm);
+                switch2ReloadAsk();
+                return;
+            }
+            /* Right plugins rows */
+            int total = switch2PluginsCount();
+            if (total > 0 && x1 >= (int)SETTINGS_LIST_X && x1 <= (int)(SETTINGS_LIST_X + SETTINGS_LIST_W)) {
+                int vis = total - s_plugins_scroll;
+                if (vis > SETTINGS_MAX_ROWS) vis = SETTINGS_MAX_ROWS;
+                for (int row = 0; row < vis; row++) {
+                    float ry = SETTINGS_LIST_Y + (float)row * SETTINGS_ROW_H;
+                    if (y1 >= (int)ry && y1 <= (int)(ry + SETTINGS_ROW_H)) {
+                        int idx = s_plugins_scroll + row;
+                        if (s_plugins_sel == idx && switch2PluginsConnected()) {
+                            switch2SfxPlay(S2Sfx_Confirm);
+                            switch2PluginsActivate(idx);
+                        } else {
+                            s_plugins_sel = idx;
+                            switch2SfxPlay(S2Sfx_Pill);
+                        }
+                        return;
+                    }
+                }
+            }
+            return;
+        }
 
         /* Group Picker modal tap handling */
         if (s_group_picker_open) {

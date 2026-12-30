@@ -9,6 +9,7 @@
 #ifdef __SWITCH2__
 #include "../switch2/switch2_ui.h"
 #include "../switch2/switch2_sfx.h"
+#include "../switch2/switch2_plugins.h"
 #endif
 
 // Define the desired framebuffer resolution (here we set it to 720p).
@@ -196,6 +197,8 @@ int main(int argc, char **argv)
 
     if (!error_screen) {
         #ifdef __SWITCH2__
+        if (switch2ReloadMustExit())
+            __nx_applet_exit_mode = 1;
         switch2UiExit();
         #endif
         graphicsExit();
