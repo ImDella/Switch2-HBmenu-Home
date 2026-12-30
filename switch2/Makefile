@@ -24,7 +24,7 @@ endif
 TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/libounce/switch2_rules
 
-APP_VERSION	:=	3.0.0
+APP_VERSION	:=	3.0.1
 APP_TITLE	:=	Homebrew Menu
 APP_AUTHOR	:=	ImDella, ouncebrew, switchbrew
 

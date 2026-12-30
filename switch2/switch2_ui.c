@@ -85,6 +85,7 @@ enum {
     SET_WALLPAPER,
     SET_WALLPAPER_DIM,
     SET_SHOW_HEADER,
+    SET_SHOW_SCROLLBAR,
     SET_OPENING,
     SET_RING_SPEED,
     SET_ACCENT_PRESET,
@@ -142,6 +143,7 @@ typedef struct {
     int show_battery_pct;   /* 0 = Off, 1 = On */
     int clock_12h;          /* 0 = 24-Hour, 1 = 12-Hour */
     int show_header;        /* 0 = Off (hide the badge and title), 1 = On */
+    int show_scrollbar;     /* 0 = Hidden, 1 = Show draggable scrollbars */
     int hide_folders;       /* 0 = Off, 1 = Hide folder entries from the lists */
     int boot_video;         /* Switch2BootVideo_*: FirstOpening, Always, Never */
     int boot_video_audio;   /* 0 = Off, 1 = Play the clip's own audio */
@@ -173,6 +175,7 @@ static const Switch2Settings kDefaultCfg = {
     .show_battery_pct = 0,
     .clock_12h = 0,
     .show_header = 1,
+    .show_scrollbar = 1,
     .hide_folders = 0,
     .boot_video = Switch2BootVideo_FirstOpening,
     .boot_video_audio = 1,
@@ -342,6 +345,8 @@ static bool s_touch_is_tap = false;
 static int s_touch_start_x = 0, s_touch_start_y = 0;
 static int s_touch_prev_x = 0, s_touch_prev_y = 0;
 static float s_touch_vel_x = 0.0f;
+static bool s_touch_free_scroll = false;
+static int s_sb_drag_mode = 0; /* 0=none, 1=Carousel, 2=Grid, 3=Groups, 4=Settings, 5=Plugins */
 
 /* --- Color & Utility Helpers ---------------------------------------------- */
 
@@ -633,6 +638,7 @@ static void switch2SettingsSave(void) {
     SAVE_INT("show_battery_pct", s_cfg.show_battery_pct);
     SAVE_INT("clock_12h", s_cfg.clock_12h);
     SAVE_INT("show_header", s_cfg.show_header);
+    SAVE_INT("show_scrollbar", s_cfg.show_scrollbar);
     SAVE_INT("hide_folders", s_cfg.hide_folders);
     SAVE_INT("boot_video", s_cfg.boot_video);
     SAVE_INT("boot_video_audio", s_cfg.boot_video_audio);
@@ -680,6 +686,7 @@ static void switch2SettingsLoad(void) {
         if (config_lookup_int(&cfg, "show_battery_pct", &v)) s_cfg.show_battery_pct = v ? 1 : 0;
         if (config_lookup_int(&cfg, "clock_12h", &v))        s_cfg.clock_12h        = v ? 1 : 0;
         if (config_lookup_int(&cfg, "show_header", &v))      s_cfg.show_header      = v ? 1 : 0;
+        if (config_lookup_int(&cfg, "show_scrollbar", &v))   s_cfg.show_scrollbar   = v ? 1 : 0;
         if (config_lookup_int(&cfg, "hide_folders", &v))     s_cfg.hide_folders     = v ? 1 : 0;
         if (config_lookup_int(&cfg, "boot_video", &v))       s_cfg.boot_video       = (v >= 0 && v <= 2) ? v : 0;
         if (config_lookup_int(&cfg, "boot_video_audio", &v)) s_cfg.boot_video_audio = v ? 1 : 0;
@@ -1496,6 +1503,60 @@ static void drawGroupHeaderInfo(menu_s *menu, int group_idx, float center_x, flo
     DrawText(interuiregular14, (uint32_t)sx, (uint32_t)(title_y + 24.0f), muted, subBuf);
 }
 
+static void drawHScrollbar(float x, float y, float w, float h, float scroll, float max_scroll, float view_frac, bool dragging) {
+    if (!s_cfg.show_scrollbar || max_scroll <= 1.0f || w <= h)
+        return;
+    bool dark = isDarkTheme();
+    float draw_h = dragging ? (h + 2.0f) : h;
+    float draw_y = dragging ? (y - 1.0f) : y;
+    float r = draw_h * 0.5f;
+    uint32_t track_col = dark ? makeRGBA(255, 255, 255, dragging ? 56 : 36) : makeRGBA(0, 0, 0, dragging ? 42 : 28);
+    uint32_t thumb_col = dragging
+        ? (getAccentColor(dark).abgr | 0xff000000u)
+        : (dark ? makeRGBA(220, 224, 234, 165) : makeRGBA(76, 80, 92, 150));
+
+    if (view_frac < 0.14f) view_frac = 0.14f;
+    if (view_frac > 0.85f) view_frac = 0.85f;
+    float thumb_w = w * view_frac;
+    if (thumb_w < 36.0f) thumb_w = 36.0f;
+    if (thumb_w > w) thumb_w = w;
+
+    float t = scroll / max_scroll;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float thumb_x = x + (w - thumb_w) * t;
+
+    renderRoundedRectF(x, draw_y, w, draw_h, r, track_col);
+    renderRoundedRectF(thumb_x, draw_y, thumb_w, draw_h, r, thumb_col);
+}
+
+static void drawVScrollbar(float x, float y, float w, float h, float scroll, float max_scroll, float view_frac, bool dragging) {
+    if (!s_cfg.show_scrollbar || max_scroll <= 0.001f || h <= w)
+        return;
+    bool dark = isDarkTheme();
+    float draw_w = dragging ? (w + 2.0f) : w;
+    float draw_x = dragging ? (x - 1.0f) : x;
+    float r = draw_w * 0.5f;
+    uint32_t track_col = dark ? makeRGBA(255, 255, 255, dragging ? 56 : 36) : makeRGBA(0, 0, 0, dragging ? 42 : 28);
+    uint32_t thumb_col = dragging
+        ? (getAccentColor(dark).abgr | 0xff000000u)
+        : (dark ? makeRGBA(220, 224, 234, 165) : makeRGBA(76, 80, 92, 150));
+
+    if (view_frac < 0.14f) view_frac = 0.14f;
+    if (view_frac > 0.85f) view_frac = 0.85f;
+    float thumb_h = h * view_frac;
+    if (thumb_h < 32.0f) thumb_h = 32.0f;
+    if (thumb_h > h) thumb_h = h;
+
+    float t = scroll / max_scroll;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float thumb_y = y + (h - thumb_h) * t;
+
+    renderRoundedRectF(draw_x, y, draw_w, h, r, track_col);
+    renderRoundedRectF(draw_x, thumb_y, draw_w, thumb_h, r, thumb_col);
+}
+
 static void drawCarouselView(menu_s *menu) {
     int gc = inlineGroupsCount();
     int content_slots = gc + s_visible_count;
@@ -1522,7 +1583,7 @@ static void drawCarouselView(menu_s *menu) {
             s_touch_vel_x *= 0.88f;
             if (s_scroll_x < 0.0f) { s_scroll_x = 0.0f; s_touch_vel_x = 0.0f; }
             if (s_scroll_x > max_scroll) { s_scroll_x = max_scroll; s_touch_vel_x = 0.0f; }
-        } else {
+        } else if (!s_touch_free_scroll) {
             s_touch_vel_x = 0.0f;
             float active_center = CAROUSEL_START_X + (float)s_sel * CAROUSEL_STRIDE + CAROUSEL_TILE_SZ * 0.5f;
             float target_scroll = active_center - SCREEN_W * 0.42f;
@@ -1530,6 +1591,8 @@ static void drawCarouselView(menu_s *menu) {
             if (target_scroll > max_scroll) target_scroll = max_scroll;
             s_scroll_x += (target_scroll - s_scroll_x) * 0.22f;
             if (fabsf(target_scroll - s_scroll_x) < 0.25f) s_scroll_x = target_scroll;
+        } else {
+            s_touch_vel_x = 0.0f;
         }
     }
 
@@ -1577,6 +1640,11 @@ static void drawCarouselView(menu_s *menu) {
         }
         renderSetAlphaScale(1.0f);
     }
+
+    if (max_scroll > 1.0f) {
+        float view_frac = SCREEN_W / (SCREEN_W + max_scroll);
+        drawHScrollbar(420.0f, 486.0f + slide_y, 440.0f, 5.0f, s_scroll_x, max_scroll, view_frac, s_sb_drag_mode == 1);
+    }
 }
 
 static void drawGridView(menu_s *menu) {
@@ -1590,7 +1658,7 @@ static void drawGridView(menu_s *menu) {
     if (s_sel >= content_slots) s_sel = content_slots - 1;
     int sel_row = s_sel / GRID_COLS;
     float max_scroll_y = gridMaxScrollY();
-    if (!s_touch_active) {
+    if (!s_touch_active && !s_touch_free_scroll) {
         float target_y = (sel_row > 0) ? (float)(sel_row - 1) * GRID_STRIDE_Y : 0.0f;
         if (target_y > max_scroll_y) target_y = max_scroll_y;
         s_grid_scroll_y += (target_y - s_grid_scroll_y) * 0.22f;
@@ -1648,6 +1716,14 @@ static void drawGridView(menu_s *menu) {
             drawGroupHeaderInfo(menu, s_sel, SCREEN_W * 0.5f, 112.0f);
         else
             drawFocusedHeaderInfo(s_visible[s_sel - gc], SCREEN_W * 0.5f, 112.0f, false);
+    }
+
+    if (max_scroll_y > 1.0f) {
+        int total_rows = (content_slots + GRID_COLS - 1) / GRID_COLS;
+        float view_frac = (total_rows > 0) ? (2.0f / (float)total_rows) : 1.0f;
+        drawVScrollbar(1236.0f, GRID_CLIP_TOP + 10.0f, 6.0f,
+                       (GRID_CLIP_BOTTOM - GRID_CLIP_TOP) - 20.0f,
+                       s_grid_scroll_y, max_scroll_y, view_frac, s_sb_drag_mode == 2);
     }
 }
 
@@ -1762,7 +1838,7 @@ static void drawGroupsView(menu_s *menu) {
 
     int sel_row = s_group_sel / GROUPS_COLS;
     float max_scroll = groupsMaxScrollY();
-    if (!s_touch_active) {
+    if (!s_touch_active && !s_touch_free_scroll) {
         float target_y = (sel_row > 0) ? (float)(sel_row - 1) * GROUPS_STRIDE_Y : 0.0f;
         if (target_y > max_scroll) target_y = max_scroll;
         s_groups_scroll_y += (target_y - s_groups_scroll_y) * 0.22f;
@@ -1831,6 +1907,14 @@ static void drawGroupsView(menu_s *menu) {
                          accent, titleBuf, 620, "...");
         GetTextDimensions(interuiregular14, subBuf, &sw, &sh);
         DrawText(interuiregular14, (uint32_t)(SCREEN_W * 0.5f - (float)sw * 0.5f), 130, muted, subBuf);
+    }
+
+    if (max_scroll > 1.0f) {
+        int total_rows = (total_cards + GROUPS_COLS - 1) / GROUPS_COLS;
+        float view_frac = (total_rows > 0) ? (2.0f / (float)total_rows) : 1.0f;
+        drawVScrollbar(1236.0f, GROUPS_CLIP_TOP + 10.0f, 6.0f,
+                       (GROUPS_CLIP_BOT - GROUPS_CLIP_TOP) - 20.0f,
+                       s_groups_scroll_y, max_scroll, view_frac, s_sb_drag_mode == 3);
     }
 }
 
@@ -2158,6 +2242,7 @@ static int getCategoryItems(S2SettingsCat cat, int *out_ids) {
         out_ids[n++] = SET_WALLPAPER;
         out_ids[n++] = SET_WALLPAPER_DIM;
         out_ids[n++] = SET_SHOW_HEADER;
+        out_ids[n++] = SET_SHOW_SCROLLBAR;
         out_ids[n++] = SET_OPENING;
         out_ids[n++] = SET_RING_SPEED;
         out_ids[n++] = SET_ACCENT_PRESET;
@@ -2199,6 +2284,7 @@ static const char *settingLabel(int id) {
     case SET_WALLPAPER:          return "Wallpaper";
     case SET_WALLPAPER_DIM:      return "Wallpaper Dimming";
     case SET_SHOW_HEADER:        return "Header Logo & Title";
+    case SET_SHOW_SCROLLBAR:     return "Scrollbars";
     case SET_OPENING:            return "Opening Transition";
     case SET_RING_SPEED:         return "Focus Border Speed";
     case SET_ACCENT_PRESET:      return "Focus & Accent Color";
@@ -2252,6 +2338,9 @@ static void formatSettingValue(int id, char *buf, size_t sz) {
         break;
     case SET_SHOW_HEADER:
         snprintf(buf, sz, "%s", s_cfg.show_header ? "Show" : "Hidden");
+        break;
+    case SET_SHOW_SCROLLBAR:
+        snprintf(buf, sz, "%s", s_cfg.show_scrollbar ? "Show" : "Hidden");
         break;
     case SET_HIDE_FOLDERS:
         snprintf(buf, sz, "%s", s_cfg.hide_folders ? "Hidden" : "Show");
@@ -2457,6 +2546,9 @@ static void changeSettingById(int id, int delta, bool is_a_press) {
         break;
     case SET_SHOW_HEADER:
         s_cfg.show_header = s_cfg.show_header ? 0 : 1;
+        break;
+    case SET_SHOW_SCROLLBAR:
+        s_cfg.show_scrollbar = s_cfg.show_scrollbar ? 0 : 1;
         break;
     case SET_HIDE_FOLDERS:
         s_cfg.hide_folders = s_cfg.hide_folders ? 0 : 1;
@@ -2885,7 +2977,7 @@ static void drawSettingsView(void) {
         DrawText(interuiregular14, 68, 456, muted, "MP4 / MKV / MOV / WEBM");
     }
 
-    DrawText(interuiregular14, 68, 550, muted, "Switch 2 HOME UI v3.0.0");
+    DrawText(interuiregular14, 68, 550, muted, "Switch 2 HOME UI v3.0.1");
     DrawText(interuiregular14, 68, 572, muted, "by ImDella");
     DrawText(interuiregular14, 68, 594, muted, "Base: ouncebrew / switchbrew");
     DrawText(interuiregular14, 68, 616, muted, "Saved automatically to SD");
@@ -2955,6 +3047,13 @@ static void drawSettingsView(void) {
             renderRoundedRectF(bx, rcy - 4.0f, 120.0f, 8.0f, 4.0f, sep_col);
             renderRoundedRectF(bx, rcy - 4.0f, 120.0f * ((float)val_i / 255.0f), 8.0f, 4.0f, bar_col);
         }
+    }
+
+    if (count > SETTINGS_MAX_ROWS) {
+        drawVScrollbar(SETTINGS_LIST_X + SETTINGS_LIST_W + 10.0f, SETTINGS_LIST_Y + 6.0f, 6.0f,
+                       (float)SETTINGS_MAX_ROWS * SETTINGS_ROW_H - 12.0f,
+                       (float)s_settings_scroll, (float)(count - SETTINGS_MAX_ROWS),
+                       (float)SETTINGS_MAX_ROWS / (float)count, s_sb_drag_mode == 4);
     }
 
     /* Footer bar */
@@ -3134,7 +3233,7 @@ static void drawPluginsView(void) {
     renderRoundedRectF(66.0f, 492.0f, 4.0f, 24.0f, 2.0f, makeRGBA(238, 86, 74, 255));
     DrawText(interuiregular18, 82, 511, connected ? txt : muted, "L  Reload kaiHEN");
 
-    DrawText(interuiregular14, 64, 572, muted, "Switch 2 HOME UI v3.0.0");
+    DrawText(interuiregular14, 64, 572, muted, "Switch 2 HOME UI v3.0.1");
     DrawText(interuiregular14, 64, 594, muted, "Hot reload & live control");
     DrawText(interuiregular14, 64, 616, muted, "Powered by kaiHEN 1.0");
 
@@ -3220,6 +3319,13 @@ static void drawPluginsView(void) {
             renderRoundedRectF(bx, rcy - 13.0f, bw, 26.0f, 13.0f, badge_bg);
             DrawText(interuiregular14, (uint32_t)(bx + 11.0f),
                      (uint32_t)(rcy + fontBaselineOffset(interuiregular14)), badge_fg, st_txt);
+        }
+
+        if (total > SETTINGS_MAX_ROWS) {
+            drawVScrollbar(SETTINGS_LIST_X + SETTINGS_LIST_W + 10.0f, SETTINGS_LIST_Y + 6.0f, 6.0f,
+                           (float)SETTINGS_MAX_ROWS * SETTINGS_ROW_H - 12.0f,
+                           (float)s_plugins_scroll, (float)(total - SETTINGS_MAX_ROWS),
+                           (float)SETTINGS_MAX_ROWS / (float)total, s_sb_drag_mode == 5);
         }
 
         if (!connected) {
@@ -3514,6 +3620,9 @@ bool switch2MenuUpdate(u64 down) {
             switch2BootVideoEnd();
         return false;
     }
+
+    if (down != 0)
+        s_touch_free_scroll = false;
 
     rebuildVisibleList(menu);
 
@@ -3839,8 +3948,12 @@ bool switch2MenuUpdate(u64 down) {
         } else if (down & HidNpadButton_AnyUp) {
             if (s_group_sel >= GROUPS_COLS) s_group_sel -= GROUPS_COLS;
         } else if (down & HidNpadButton_AnyDown) {
+            int cur_row = s_group_sel / GROUPS_COLS;
+            int last_row = (total_cards - 1) / GROUPS_COLS;
             if (s_group_sel + GROUPS_COLS < total_cards)
                 s_group_sel += GROUPS_COLS;
+            else if (cur_row < last_row)
+                s_group_sel = total_cards - 1;
             else
                 s_focus = S2Focus_Pill;
         } else if (down & HidNpadButton_ZL) {
@@ -4027,8 +4140,12 @@ bool switch2MenuUpdate(u64 down) {
         } else if (down & HidNpadButton_AnyUp) {
             if (s_sel >= GRID_COLS) s_sel -= GRID_COLS;
         } else if (down & HidNpadButton_AnyDown) {
+            int cur_row = s_sel / GRID_COLS;
+            int last_row = (content_slots > 0) ? ((content_slots - 1) / GRID_COLS) : 0;
             if (s_sel + GRID_COLS < content_slots)
                 s_sel += GRID_COLS;
+            else if (cur_row < last_row)
+                s_sel = content_slots - 1;
             else
                 s_focus = S2Focus_Pill;
         } else if (down & HidNpadButton_ZL) {
@@ -4051,6 +4168,77 @@ bool switch2MenuUpdate(u64 down) {
     return false;
 }
 
+static void applyScrollbarDrag(int tx, int ty) {
+    if (s_sb_drag_mode == 1) {
+        float max_s = carouselMaxScroll();
+        if (max_s > 1.0f) {
+            float t = ((float)tx - 420.0f) / 440.0f;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            s_scroll_x = t * max_s;
+            s_touch_vel_x = 0.0f;
+            s_touch_free_scroll = true;
+        }
+    } else if (s_sb_drag_mode == 2) {
+        float max_y = gridMaxScrollY();
+        if (max_y > 1.0f) {
+            float y0 = GRID_CLIP_TOP + 10.0f;
+            float h = (GRID_CLIP_BOTTOM - GRID_CLIP_TOP) - 20.0f;
+            float t = ((float)ty - y0) / h;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            s_grid_scroll_y = t * max_y;
+            s_touch_free_scroll = true;
+        }
+    } else if (s_sb_drag_mode == 3) {
+        float max_y = groupsMaxScrollY();
+        if (max_y > 1.0f) {
+            float y0 = GROUPS_CLIP_TOP + 10.0f;
+            float h = (GROUPS_CLIP_BOT - GROUPS_CLIP_TOP) - 20.0f;
+            float t = ((float)ty - y0) / h;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            s_groups_scroll_y = t * max_y;
+            s_touch_free_scroll = true;
+        }
+    } else if (s_sb_drag_mode == 4) {
+        int items[32];
+        int count = getCategoryItems(s_settings_cat, items);
+        if (count > SETTINGS_MAX_ROWS) {
+            float y0 = SETTINGS_LIST_Y + 6.0f;
+            float h = (float)SETTINGS_MAX_ROWS * SETTINGS_ROW_H - 12.0f;
+            float t = ((float)ty - y0) / h;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            int max_sc = count - SETTINGS_MAX_ROWS;
+            s_settings_scroll = (int)(t * (float)max_sc + 0.5f);
+            if (s_settings_scroll < 0) s_settings_scroll = 0;
+            if (s_settings_scroll > max_sc) s_settings_scroll = max_sc;
+            if (s_settings_sel < s_settings_scroll)
+                s_settings_sel = s_settings_scroll;
+            if (s_settings_sel >= s_settings_scroll + SETTINGS_MAX_ROWS)
+                s_settings_sel = s_settings_scroll + SETTINGS_MAX_ROWS - 1;
+        }
+    } else if (s_sb_drag_mode == 5) {
+        int total = switch2PluginsCount();
+        if (total > SETTINGS_MAX_ROWS) {
+            float y0 = SETTINGS_LIST_Y + 6.0f;
+            float h = (float)SETTINGS_MAX_ROWS * SETTINGS_ROW_H - 12.0f;
+            float t = ((float)ty - y0) / h;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            int max_sc = total - SETTINGS_MAX_ROWS;
+            s_plugins_scroll = (int)(t * (float)max_sc + 0.5f);
+            if (s_plugins_scroll < 0) s_plugins_scroll = 0;
+            if (s_plugins_scroll > max_sc) s_plugins_scroll = max_sc;
+            if (s_plugins_sel < s_plugins_scroll)
+                s_plugins_sel = s_plugins_scroll;
+            if (s_plugins_sel >= s_plugins_scroll + SETTINGS_MAX_ROWS)
+                s_plugins_sel = s_plugins_scroll + SETTINGS_MAX_ROWS - 1;
+        }
+    }
+}
+
 void switch2HandleTouch(menu_s *menu) {
     if (s_launching_entry)
         return;
@@ -4058,6 +4246,7 @@ void switch2HandleTouch(menu_s *menu) {
     /* Block touch interactions while the boot video clip owns the screen. */
     if (switch2BootVideoActive()) {
         s_touch_active = false;
+        s_sb_drag_mode = 0;
         return;
     }
 
@@ -4073,30 +4262,68 @@ void switch2HandleTouch(menu_s *menu) {
             s_touch_start_x = s_touch_prev_x = tx;
             s_touch_start_y = s_touch_prev_y = ty;
             s_touch_vel_x = 0.0f;
+            s_sb_drag_mode = 0;
+
+            /* Hit-test visible scrollbars for direct Windows-style dragging */
+            if (s_cfg.show_scrollbar && !menuIsMsgBoxOpen() && !s_group_picker_open &&
+                !switch2ReloadIsActive() && switch2PluginsForcePrompt() == S2ForcePrompt_None) {
+                if (s_view == S2View_Carousel && carouselMaxScroll() > 1.0f &&
+                    tx >= 400 && tx <= 880 && ty >= 466 && ty <= 510) {
+                    s_sb_drag_mode = 1;
+                } else if (s_view == S2View_Grid && gridMaxScrollY() > 1.0f &&
+                           tx >= 1212 && tx <= 1278 && ty >= (int)GRID_CLIP_TOP && ty <= (int)GRID_CLIP_BOTTOM) {
+                    s_sb_drag_mode = 2;
+                } else if (s_view == S2View_Groups && groupsMaxScrollY() > 1.0f &&
+                           tx >= 1212 && tx <= 1278 && ty >= (int)GROUPS_CLIP_TOP && ty <= (int)GROUPS_CLIP_BOT) {
+                    s_sb_drag_mode = 3;
+                } else if (s_view == S2View_Settings &&
+                           tx >= (int)(SETTINGS_LIST_X + SETTINGS_LIST_W - 8.0f) && tx <= 1278 &&
+                           ty >= (int)SETTINGS_LIST_Y && ty <= (int)(SETTINGS_LIST_Y + SETTINGS_MAX_ROWS * SETTINGS_ROW_H)) {
+                    int items[32];
+                    if (getCategoryItems(s_settings_cat, items) > SETTINGS_MAX_ROWS)
+                        s_sb_drag_mode = 4;
+                } else if (s_view == S2View_Plugins && switch2PluginsCount() > SETTINGS_MAX_ROWS &&
+                           tx >= (int)(SETTINGS_LIST_X + SETTINGS_LIST_W - 8.0f) && tx <= 1278 &&
+                           ty >= (int)SETTINGS_LIST_Y && ty <= (int)(SETTINGS_LIST_Y + SETTINGS_MAX_ROWS * SETTINGS_ROW_H)) {
+                    s_sb_drag_mode = 5;
+                }
+                if (s_sb_drag_mode != 0) {
+                    s_touch_is_tap = false;
+                    applyScrollbarDrag(tx, ty);
+                }
+            }
         } else {
             int dx = tx - s_touch_prev_x;
             int dy = ty - s_touch_prev_y;
-            if (abs(tx - s_touch_start_x) > 18 || abs(ty - s_touch_start_y) > 18)
+            if (s_sb_drag_mode != 0) {
                 s_touch_is_tap = false;
-            if (!s_touch_is_tap && !menuIsMsgBoxOpen() && !s_group_picker_open) {
-                if (s_view == S2View_Carousel) {
-                    /* Audit Fix #3: clamp horizontal drag to [0, max_scroll] */
-                    float max_s = carouselMaxScroll();
-                    s_scroll_x -= (float)dx;
-                    s_touch_vel_x = (float)dx;
-                    if (s_scroll_x < 0.0f) s_scroll_x = 0.0f;
-                    if (s_scroll_x > max_s) s_scroll_x = max_s;
-                } else if (s_view == S2View_Grid) {
-                    /* Audit Fix #7: vertical touch drag in All Software Grid */
-                    float max_y = gridMaxScrollY();
-                    s_grid_scroll_y -= (float)dy;
-                    if (s_grid_scroll_y < 0.0f) s_grid_scroll_y = 0.0f;
-                    if (s_grid_scroll_y > max_y) s_grid_scroll_y = max_y;
-                } else if (s_view == S2View_Groups) {
-                    float max_y = groupsMaxScrollY();
-                    s_groups_scroll_y -= (float)dy;
-                    if (s_groups_scroll_y < 0.0f) s_groups_scroll_y = 0.0f;
-                    if (s_groups_scroll_y > max_y) s_groups_scroll_y = max_y;
+                applyScrollbarDrag(tx, ty);
+            } else {
+                if (abs(tx - s_touch_start_x) > 18 || abs(ty - s_touch_start_y) > 18)
+                    s_touch_is_tap = false;
+                if (!s_touch_is_tap && !menuIsMsgBoxOpen() && !s_group_picker_open) {
+                    if (s_view == S2View_Carousel) {
+                        /* Audit Fix #3: clamp horizontal drag to [0, max_scroll] */
+                        float max_s = carouselMaxScroll();
+                        s_scroll_x -= (float)dx;
+                        s_touch_vel_x = (float)dx;
+                        if (s_scroll_x < 0.0f) s_scroll_x = 0.0f;
+                        if (s_scroll_x > max_s) s_scroll_x = max_s;
+                        s_touch_free_scroll = true;
+                    } else if (s_view == S2View_Grid) {
+                        /* Audit Fix #7: vertical touch drag in All Software Grid */
+                        float max_y = gridMaxScrollY();
+                        s_grid_scroll_y -= (float)dy;
+                        if (s_grid_scroll_y < 0.0f) s_grid_scroll_y = 0.0f;
+                        if (s_grid_scroll_y > max_y) s_grid_scroll_y = max_y;
+                        s_touch_free_scroll = true;
+                    } else if (s_view == S2View_Groups) {
+                        float max_y = groupsMaxScrollY();
+                        s_groups_scroll_y -= (float)dy;
+                        if (s_groups_scroll_y < 0.0f) s_groups_scroll_y = 0.0f;
+                        if (s_groups_scroll_y > max_y) s_groups_scroll_y = max_y;
+                        s_touch_free_scroll = true;
+                    }
                 }
             }
             s_touch_prev_x = tx;
@@ -4107,6 +4334,7 @@ void switch2HandleTouch(menu_s *menu) {
         int y1 = s_touch_start_y;
         bool was_tap = s_touch_is_tap;
         s_touch_active = false;
+        s_sb_drag_mode = 0;
 
         if (!was_tap || menuIsNetloaderActive())
             return;
@@ -4319,6 +4547,7 @@ void switch2HandleTouch(menu_s *menu) {
                 if (dx * dx + dy * dy <= (PILL_BTN_RADIUS + 10.0f) * (PILL_BTN_RADIUS + 10.0f)) {
                     s_pill_idx = i;
                     s_focus = S2Focus_Pill;
+                    s_touch_free_scroll = false;
                     triggerPillAction(i);
                     return;
                 }
@@ -4362,6 +4591,7 @@ void switch2HandleTouch(menu_s *menu) {
                             }
                         } else {
                             switch2SfxPlay(S2Sfx_Move);
+                            s_touch_free_scroll = false;
                             s_focus = S2Focus_Apps;
                             s_group_sel = i;
                         }
@@ -4397,6 +4627,7 @@ void switch2HandleTouch(menu_s *menu) {
                             }
                         } else {
                             switch2SfxPlay(S2Sfx_Move);
+                            s_touch_free_scroll = false;
                             s_focus = S2Focus_Apps;
                             s_sel = i;
                             if (i >= gc && i < content_slots && s_visible_indices[i - gc] >= 0)
@@ -4433,6 +4664,7 @@ void switch2HandleTouch(menu_s *menu) {
                             }
                         } else {
                             switch2SfxPlay(S2Sfx_Move);
+                            s_touch_free_scroll = false;
                             s_focus = S2Focus_Apps;
                             s_sel = i;
                             if (i >= gc && i < content_slots && s_visible_indices[i - gc] >= 0)

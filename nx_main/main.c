@@ -41,6 +41,9 @@ void audio_exit(void);
 #endif
 
 extern u32 __nx_applet_exit_mode;
+#ifdef __SWITCH2__
+static bool g_userExit = false;
+#endif
 
 int main(int argc, char **argv)
 {
@@ -197,7 +200,7 @@ int main(int argc, char **argv)
 
     if (!error_screen) {
         #ifdef __SWITCH2__
-        if (switch2ReloadMustExit())
+        if (g_userExit || switch2ReloadMustExit())
             __nx_applet_exit_mode = 1;
         switch2UiExit();
         #endif
@@ -244,7 +247,10 @@ bool menuUpdate(void) {
     u64 down = menuGetKeysDown();
 #ifdef __SWITCH2__
     switch2HandleTouch(menu);
-    return switch2MenuUpdate(down);
+    bool exit_now = switch2MenuUpdate(down);
+    if (exit_now)
+        g_userExit = true;
+    return exit_now;
 #endif
     ThemeLayoutObject *layoutobj = &themeCurrent.layoutObjects[ThemeLayoutId_MenuListTiles];
     int entries_count = layoutobj->posEnd[0];
